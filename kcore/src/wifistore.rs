@@ -467,8 +467,11 @@ pub fn key_from_words(next: &mut dyn FnMut() -> Option<u32>) -> Option<[u8; 32]>
     varied.then_some(out)
 }
 
-/// Words read for a key.
-pub const KEY_WORDS: usize = 256;
+/// Counted words read for a key: ADC codes, which #773 credits at 0.5 bit each (the claim of the entropy service), so 1,024 of
+/// them are 512 bits for a 256-bit key. `MIX_WORDS` `RNG_DATA` words follow, hashed in but uncounted, as the rng service does.
+pub const KEY_WORDS: usize = 1024 + MIX_WORDS;
+pub const COUNTED_WORDS: usize = 1024;
+pub const MIX_WORDS: usize = 128;
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn nonce(seq: u32) -> [u8; 12] {

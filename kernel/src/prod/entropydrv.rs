@@ -125,11 +125,21 @@ pub(super) fn poll() {
     }
 }
 
-/// Key material for the saved Wi-Fi networks (#863): `wifistore::KEY_WORDS` raw noise words from the live source, conditioned
-/// by SHA-256. False when the source is not up or stops. Core 0's serve path only, at most once in the badge's life.
+/// Key material for the saved Wi-Fi networks (#863): `COUNTED_WORDS` ADC codes (the source #773 credits, 0.5 bit each: 512
+/// bits for a 256-bit key) then `MIX_WORDS` `RNG_DATA` words (hashed in, uncounted), conditioned by SHA-256. False when the
+/// source is not up or stops. Core 0's serve path only, at most once in the badge's life (about 32 ms).
 pub(crate) fn key_material(out: &mut [u8; 32]) -> bool {
+    use lichen_kcore::wifistore::COUNTED_WORDS;
     let mut host = Board;
-    let key = lichen_kcore::wifistore::key_from_words(&mut || host.sample().ok());
+    let mut n = 0usize;
+    let key = lichen_kcore::wifistore::key_from_words(&mut || {
+        n += 1;
+        if n <= COUNTED_WORDS {
+            host.code().ok()
+        } else {
+            host.sample().ok()
+        }
+    });
     match key {
         Some(k) => {
             *out = k;
