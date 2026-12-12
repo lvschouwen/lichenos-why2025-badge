@@ -209,3 +209,27 @@ fn a_system_partition_on_the_mbr_or_overlapping_another_entry_fails_the_mount() 
         assert_eq!(d.image(), before, "{what}: nothing written");
     }
 }
+
+#[test]
+fn a_failed_idle_scan_never_moves_the_scan_into_a_request_and_is_retried_later() {
+    let f = Disk::blank(SECTORS);
+    crate::format(f.clone()).unwrap();
+    let mut token = HybridToken::new();
+    let mut fat = Svc::mount(f.clone(), &mut token).unwrap();
+    let root = fat.grant("/", crate::Rights::READ).unwrap();
+    // the scan's first read fails
+    f.fail_read(f.reads() + 1);
+    assert!(fat.idle_step().is_err(), "the scan hit a device error");
+    let reads = f.reads();
+    for _ in 0..3 {
+        assert_eq!(fat.known_space(&root, "/x").unwrap(), None, "still unknown, so EAGAIN upstairs");
+    }
+    assert_eq!(f.reads(), reads, "a request never scans, whatever the idle step did");
+    // retried only after a pause of idle steps, not at once and not in a loop
+    for i in 0..crate::fat::SCAN_RETRY_IDLES {
+        assert!(!fat.idle_step().unwrap(), "idle step {i} waits");
+    }
+    assert_eq!(f.reads(), reads, "nothing was read while waiting");
+    assert!(fat.idle_step().unwrap(), "the retry");
+    assert!(fat.known_space(&root, "/x").unwrap().is_some());
+}
