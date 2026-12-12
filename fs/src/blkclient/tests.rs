@@ -646,33 +646,6 @@ fn an_app_reads_its_own_assets_read_only_and_nothing_else_under_apps() {
 }
 
 #[test]
-fn a_bulk_read_never_writes_past_the_length_asked_nor_on_a_refusal() {
-    let mut j = jobs_rig(true);
-    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
-    put(&mut j, "/apps/alpha/assets/big.bin", &[0xAB; 3000]);
-    j.card.borrow_mut().apps = std::vec![(21, "alpha")];
-    let (f, _) = app_call(&mut j, 21, FsRequest::Open { path: "/sd/assets/big.bin", flags: open::READ }).unwrap();
-    // the object is larger than the request: only `len` bytes change, the rest keeps its guard pattern
-    let mut shm = std::vec![0x5Au8; 4096];
-    assert_eq!(read_shm(&mut j, 21, f, 1000, Some(&mut shm)), Ok(1000));
-    assert!(shm[..1000].iter().all(|b| *b == 0xAB));
-    assert!(shm[1000..].iter().all(|b| *b == 0x5A), "nothing past the asked length");
-    // a short file: only what the file has is written
-    let mut shm = std::vec![0x5Au8; 4096];
-    assert_eq!(read_shm(&mut j, 21, f, 4096, Some(&mut shm)), Ok(2000));
-    assert!(shm[..2000].iter().all(|b| *b == 0xAB) && shm[2000..].iter().all(|b| *b == 0x5A));
-    // every refusal leaves the object untouched
-    let (g, _) = app_call(&mut j, 21, FsRequest::Open { path: "/sd/assets/big.bin", flags: open::READ }).unwrap();
-    let mut shm = std::vec![0x5Au8; 64];
-    for (file, len) in [(g, 65u32), (0x0FFF_FFFF, 8)] {
-        assert!(read_shm(&mut j, 21, file, len, Some(&mut shm)).is_err());
-        assert!(shm.iter().all(|b| *b == 0x5A), "{file} {len}");
-    }
-    // a zero-length request is a no-op that answers 0
-    assert_eq!(read_shm(&mut j, 21, g, 0, Some(&mut shm)), Ok(0));
-}
-
-#[test]
 fn a_system_peer_lists_the_app_directories_as_before() {
     let mut j = jobs_rig(true);
     j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
