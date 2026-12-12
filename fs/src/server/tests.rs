@@ -371,7 +371,7 @@ fn paths_live_under_sd_and_open_flags_are_the_engines_combinations() {
     opened(call(&mut s, &a, Request::Open { path: "/sd/n", flags: open::WRITE | open::CREATE | open::APPEND }));
     write_file(&mut s, &a, "/sd/file", b"1");
     assert_eq!(call(&mut s, &a, Request::Open { path: "/sd/file", flags: open::DIR }), Err(err::ENOTDIR));
-    assert_eq!(call(&mut s, &a, Request::StatFs { path: "/sd" }), Err(err::ENOTSUP));
+    assert!(call(&mut s, &a, Request::StatFs { path: "/sd" }).is_ok(), "STATFS answers the free room (#877)");
 }
 
 #[test]

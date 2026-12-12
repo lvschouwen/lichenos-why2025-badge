@@ -739,7 +739,7 @@ fn a_bulk_read_fills_the_callers_object_in_steps_from_data_and_assets() {
     assert_eq!(read_shm(&mut j, 21, g, 16, None), Err(err::EINVAL));
     assert_eq!(read_shm(&mut j, 21, g, 4097, Some(&mut shm)), Err(err::EINVAL));
     assert_eq!(read_shm(&mut j, 22, g, 16, Some(&mut shm)), Err(err::EBADF));
-    assert_eq!(read_shm(&mut j, 21, 0xFFFF_FFF, 16, Some(&mut shm)), Err(err::EBADF));
+    assert_eq!(read_shm(&mut j, 21, 0x0FFF_FFFF, 16, Some(&mut shm)), Err(err::EBADF));
     let mut one = std::vec![0u8; 16];
     assert_eq!(read_shm(&mut j, 21, g, 16, Some(&mut one)), Ok(16));
     assert_eq!(one[..], big[..16], "nothing of the refused calls consumed the file");
