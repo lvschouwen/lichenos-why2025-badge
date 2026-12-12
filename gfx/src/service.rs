@@ -89,6 +89,10 @@ struct Slot {
     comp: u32,
     w: u16,
     h: u16,
+    /// The client asked for `Event::PresentDone` (SUBSCRIBE).
+    notify: bool,
+    /// The newest frame presented and not yet reported done.
+    pending: Option<u32>,
 }
 
 /// What a compose step did.
@@ -164,8 +168,23 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             Request::Present { surface } => {
                 let s = self.find(who.conn, surface).and_then(|i| self.slots[i]).ok_or(err::ENOENT)?;
                 let frame = self.comp.present(s.comp, s.conn).map_err(|_| err::ENOENT)?;
+                if s.notify {
+                    self.slots
+                        .iter_mut()
+                        .flatten()
+                        .filter(|t| t.id == s.id && t.conn == s.conn)
+                        .for_each(|t| t.pending = Some(frame));
+                }
                 self.apply_want();
                 Ok((Reply::Presented { frame }, None))
+            }
+            Request::Subscribe { surface, done } => {
+                let i = self.find(who.conn, surface).ok_or(err::ENOENT)?;
+                if let Some(s) = self.slots[i].as_mut() {
+                    s.notify = done;
+                    s.pending = None;
+                }
+                Ok((Reply::Subscribed, None))
             }
             Request::EventPoll => Ok((Reply::Event(self.pop_event(who.conn)), None)),
             Request::Focus { pid } => {
@@ -238,7 +257,18 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         };
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
-        self.slots[slot] = Some(Slot { id, conn: who.conn, pid: who.pid, key, client: Some(handle), comp, w, h });
+        self.slots[slot] = Some(Slot {
+            id,
+            conn: who.conn,
+            pid: who.pid,
+            key,
+            client: Some(handle),
+            comp,
+            w,
+            h,
+            notify: false,
+            pending: None,
+        });
         Ok((Reply::Surface(SurfaceInfo { surface: id, stride, bytes }), Some(handle)))
     }
 
@@ -349,15 +379,42 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         self.sent_focus = None;
     }
 
+    /// Queue `PresentDone` for every subscribed surface with a present waiting: the frame is composed and queued to the
+    /// panel (it shows one refresh later). One pending event per surface, updated in place, and never in place of
+    /// another client's event: a client that does not poll costs one slot per surface, and when the queue is full the
+    /// notice is dropped (the next present reports a newer frame).
+    fn report_presents(&mut self) {
+        for i in 0..SLOTS {
+            let Some(s) = self.slots[i] else { continue };
+            let Some(frame) = s.pending.filter(|_| s.notify) else { continue };
+            let ev = Event::PresentDone { surface: s.id, frame };
+            let same = |e: &Option<(u32, Event)>| {
+                e.is_some_and(|(c, old)| {
+                    c == s.conn && matches!(old, Event::PresentDone { surface, .. } if surface == s.id)
+                })
+            };
+            let at = self.events.iter().position(same).or_else(|| self.events.iter().position(Option::is_none));
+            if let Some(at) = at {
+                self.events[at] = Some((s.conn, ev));
+            }
+            if let Some(t) = self.slots[i].as_mut() {
+                t.pending = None;
+            }
+        }
+    }
+
     /// One serve round: compose what the back buffer has not seen and queue the flip.
     pub fn step(&mut self) -> Step {
         let Service { comp, slots, mem, out, .. } = self;
         let Some((b, back)) = out.back() else { return Step::Idle };
         if !comp.dirty(b) {
+            // nothing left to show: every present so far is on the glass or queued
+            self.report_presents();
             return Step::Idle;
         }
         let Some(rows) = damage_rows(comp.damage_of(b)) else {
             comp.finish(b);
+            self.report_presents();
             return Step::Idle;
         };
         let mut vis = [0u32; SURFACES];
@@ -395,6 +452,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         match out.flip(rows.0, rows.1) {
             Ok(()) => {
                 comp.finish(b);
+                self.report_presents();
                 Step::Flipped { rows: rows.1 }
             }
             Err(e) => Step::Retry(e),

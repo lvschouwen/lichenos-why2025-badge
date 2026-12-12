@@ -131,8 +131,11 @@ finishes a cut in that gap). A failed write removes its temp. `Fs::read_shm(file
 `PanelPixels::blit_l8_scaled` draws an 8-bit indexed picture through a `Palette` (RGB565 words; `Palette::from_rgb888`) at an integer
 scale, with an optional transparent index, clipped on every side (a 320x200 game at scale 2 is 640x400 on the 720x720 panel);
 `blit_keyed_scaled` does the same for an RGB565 sprite with a colour key. `gfx::Event::PresentDone { surface, frame }` (wire kind 3)
-is the frame-done event: the number PRESENT answered with reached the panel. The wire and the SDK carry it; the compositor does not
-send it yet (it is to go only to a client that asked for it, so older clients never meet it), and the bench fps row is open.
+is the frame-done event: the number PRESENT answered with is composed and queued to the panel (it shows one refresh later). A client asks
+per surface with `Gfx::subscribe_present_done(&surface, true)` (gfx op 8 SUBSCRIBE, no capability: an app only gets events of its own
+surfaces) and polls `poll_event`; the compositor keeps at most one pending PresentDone per surface (a late poll sees the newest frame, and
+never pushes another client's event out of the queue), and reports a present that needed no compose too. Off by default, so older clients never
+meet it. The bench fps row is open.
 
 ## utc (#764): the wall clock in userspace
 

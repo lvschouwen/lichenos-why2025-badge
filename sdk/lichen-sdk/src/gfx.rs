@@ -106,6 +106,16 @@ impl<O: Os> Gfx<O> {
             _ => Err(Error::PROTO),
         }
     }
+    /// Asks for (or stops) `Event::PresentDone` for each present of `s` (#876): the frame is composed and queued to the
+    /// panel, so the app may draw its next one. Off by default. Poll with `poll_event`; a late poll sees the newest
+    /// frame only. A service older than this op answers an error and the app keeps pacing on a timer.
+    pub fn subscribe_present_done(&mut self, s: &Surface<O>, on: bool) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::Subscribe { surface: s.id(), done: on }, &mut b)? {
+            Reply::Subscribed => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
     /// The next event the service queued for this client (a surface to resize or close), None when there is none. The
     /// service signals the connection's notify bit when it queues one (`Client::connect`'s notify).
     pub fn poll_event(&mut self) -> Result<Option<Event>> {
@@ -347,6 +357,7 @@ mod tests {
                 Request::SurfaceRelease { .. } => reply(&h, &Reply::Released, None),
                 Request::EventPoll => reply(&h, &Reply::Event(Some(Event::Close { surface: 7 })), None),
                 Request::Focus { .. } => reply(&h, &Reply::Focused, None),
+                Request::Subscribe { .. } => reply(&h, &Reply::Subscribed, None),
                 Request::DisplayInfo => reply(
                     &h,
                     &Reply::Display(DisplayInfo {
@@ -632,6 +643,16 @@ mod tests {
             }
             assert_eq!(a, b, "at ({ox},{oy})");
         }
+    }
+
+    #[test]
+    fn a_client_can_subscribe_to_present_done_for_its_surface() {
+        let os = MockOs::new();
+        server(&os);
+        let mut gfx = Gfx::connect(&os).unwrap();
+        let s = gfx.create_surface(8, 4, PixelFormat::Rgb565).unwrap();
+        assert_eq!(gfx.subscribe_present_done(&s, true), Ok(()));
+        assert_eq!(gfx.subscribe_present_done(&s, false), Ok(()));
     }
 
     #[test]

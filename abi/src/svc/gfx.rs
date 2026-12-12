@@ -29,6 +29,9 @@ pub mod op {
     pub const PRESENT: u16 = 5;
     pub const EVENT_POLL: u16 = 6;
     pub const FOCUS: u16 = 7;
+    /// Ask for (or stop) `Event::PresentDone` on one surface (#876, additive: no capability, a client only ever gets
+    /// events of its own surfaces).
+    pub const SUBSCRIBE: u16 = 8;
 }
 
 wire_enum! {
@@ -178,6 +181,13 @@ pub enum Request {
     Focus {
         pid: u32,
     },
+    /// `done`: the service queues `Event::PresentDone` for each present of `surface` once the frame is composed and
+    /// queued to the panel (at most one pending per surface: a client that polls late sees the newest frame). Off by
+    /// default; a surface that is released takes the setting with it.
+    Subscribe {
+        surface: u32,
+        done: bool,
+    },
 }
 
 impl Request {
@@ -190,6 +200,7 @@ impl Request {
             Request::Present { .. } => op::PRESENT,
             Request::EventPoll => op::EVENT_POLL,
             Request::Focus { .. } => op::FOCUS,
+            Request::Subscribe { .. } => op::SUBSCRIBE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -205,6 +216,10 @@ impl Request {
             }
             Request::SurfaceRelease { surface } | Request::Present { surface } => w.u32(surface),
             Request::Focus { pid } => w.u32(pid),
+            Request::Subscribe { surface, done } => {
+                w.u32(surface)?;
+                w.bool(done)
+            }
             Request::Damage { surface, rect } => {
                 w.u32(surface)?;
                 rect.put(w)
@@ -226,6 +241,7 @@ impl Request {
             op::PRESENT => Request::Present { surface: r.u32()? },
             op::EVENT_POLL => Request::EventPoll,
             op::FOCUS => Request::Focus { pid: r.u32()? },
+            op::SUBSCRIBE => Request::Subscribe { surface: r.u32()?, done: r.bool()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -246,6 +262,7 @@ pub enum Reply {
     /// The next event, None when the queue is empty.
     Event(Option<Event>),
     Focused,
+    Subscribed,
 }
 
 impl Reply {
@@ -258,6 +275,7 @@ impl Reply {
             Reply::Presented { .. } => op::PRESENT,
             Reply::Event(_) => op::EVENT_POLL,
             Reply::Focused => op::FOCUS,
+            Reply::Subscribed => op::SUBSCRIBE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -270,7 +288,7 @@ impl Reply {
                 w.u32(d.refresh_mhz)
             }
             Reply::Surface(s) => [s.surface, s.stride, s.bytes].iter().try_for_each(|&v| w.u32(v)),
-            Reply::Released | Reply::Damaged | Reply::Focused => Ok(()),
+            Reply::Released | Reply::Damaged | Reply::Focused | Reply::Subscribed => Ok(()),
             Reply::Presented { frame } => w.u32(frame),
             Reply::Event(None) => w.u8(0),
             Reply::Event(Some(Event::Configure { surface, width, height })) => {
@@ -307,6 +325,7 @@ impl Reply {
             op::DAMAGE => Reply::Damaged,
             op::PRESENT => Reply::Presented { frame: r.u32()? },
             op::FOCUS => Reply::Focused,
+            op::SUBSCRIBE => Reply::Subscribed,
             op::EVENT_POLL => Reply::Event(match r.u8()? {
                 0 => None,
                 1 => {
@@ -344,9 +363,10 @@ mod tests {
                 Request::Present { surface: 1 },
                 Request::EventPoll,
                 Request::Focus { pid: 77 },
+                Request::Subscribe { surface: 3, done: true },
             ]
         );
-        assert!((op::DISPLAY_INFO..=op::FOCUS).all(|o| ops[o as usize]));
+        assert!((op::DISPLAY_INFO..=op::SUBSCRIBE).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -371,9 +391,15 @@ mod tests {
                 Reply::Event(Some(Event::Close { surface: 3 })),
                 Reply::Event(Some(Event::PresentDone { surface: 3, frame: 99 })),
                 Reply::Focused,
+                Reply::Subscribed,
             ]
         );
-        assert!((op::DISPLAY_INFO..=op::FOCUS).all(|o| ops[o as usize]));
+        assert!((op::DISPLAY_INFO..=op::SUBSCRIBE).all(|o| ops[o as usize]));
+    }
+
+    #[test]
+    fn the_op_numbers_are_append_only() {
+        assert_eq!((op::PRESENT, op::EVENT_POLL, op::FOCUS, op::SUBSCRIBE), (5, 6, 7, 8));
     }
 
     #[test]

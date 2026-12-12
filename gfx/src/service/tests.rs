@@ -531,3 +531,107 @@ fn the_system_raise_returns_focus_to_the_shell_from_any_app() {
     assert!(matches!(s.step(), Step::Flipped { .. }));
     assert_eq!(at(&s.out, 1, 50, 50), 0x1111, "and Home is on top again");
 }
+
+fn subscribe(s: &mut Service<Mem, Out>, who: Caller, surface: u32, done: bool) -> Result<(Reply, Option<u32>), isize> {
+    s.call(who, Request::Subscribe { surface, done })
+}
+
+fn poll(s: &mut Service<Mem, Out>, who: Caller) -> Option<Event> {
+    let Ok((Reply::Event(e), _)) = s.call(who, Request::EventPoll) else { panic!("poll") };
+    e
+}
+
+#[test]
+fn present_done_comes_only_to_a_subscriber_once_the_frame_is_composed_and_queued() {
+    let mut s = service();
+    let (a, _) = create(&mut s, A, 100, 80);
+    let (b, _) = create(&mut s, B, 100, 80);
+    assert_eq!(subscribe(&mut s, A, a, true), Ok((Reply::Subscribed, None)));
+    paint(&mut s, A, a, 1);
+    paint(&mut s, B, b, 2);
+    assert_eq!(poll(&mut s, A), None, "not before the frame is composed");
+    assert_eq!(s.step(), Step::Flipped { rows: 720 });
+    let Some(Event::PresentDone { surface, frame }) = poll(&mut s, A) else { panic!("no PresentDone") };
+    assert_eq!(surface, a);
+    assert!(frame >= 1);
+    assert_eq!(poll(&mut s, A), None, "once");
+    assert_eq!(poll(&mut s, B), None, "B never asked, and A's event is not B's");
+    // the other buffer's catch-up flip reports nothing more
+    s.out.land();
+    assert_eq!(s.step(), Step::Flipped { rows: 720 });
+    assert_eq!(poll(&mut s, A), None);
+}
+
+#[test]
+fn a_present_while_a_flip_is_pending_is_reported_by_the_flip_that_shows_it() {
+    let mut s = service();
+    let (a, _) = create(&mut s, A, 100, 80);
+    subscribe(&mut s, A, a, true).unwrap();
+    paint(&mut s, A, a, 1);
+    assert_eq!(s.step(), Step::Flipped { rows: 720 });
+    poll(&mut s, A).expect("the first");
+    paint(&mut s, A, a, 2);
+    assert_eq!(s.step(), Step::Idle, "a flip is pending");
+    assert_eq!(poll(&mut s, A), None, "so the second frame is not done");
+    s.out.land();
+    assert_eq!(s.step(), Step::Flipped { rows: 720 });
+    assert!(matches!(poll(&mut s, A), Some(Event::PresentDone { .. })));
+}
+
+#[test]
+fn a_client_that_never_polls_costs_one_event_slot_and_sees_the_newest_frame() {
+    let mut s = service();
+    let (a, _) = create(&mut s, A, 100, 80);
+    let (b, _) = create(&mut s, B, 100, 80);
+    subscribe(&mut s, A, a, true).unwrap();
+    // B has an event waiting that the flood must not evict
+    s.push_event(B.conn, Event::Close { surface: b }).unwrap();
+    let mut newest = 0;
+    for i in 0..40u16 {
+        paint(&mut s, A, a, i);
+        s.step();
+        s.out.land();
+        if let Some(Event::PresentDone { frame, .. }) =
+            s.events.iter().flatten().find(|(c, _)| *c == A.conn).map(|e| e.1)
+        {
+            newest = frame;
+        }
+    }
+    assert_eq!(s.events.iter().flatten().filter(|(c, _)| *c == A.conn).count(), 1, "one slot");
+    assert!(newest > 20, "the newest frame, not the first: {newest}");
+    assert_eq!(poll(&mut s, B), Some(Event::Close { surface: b }), "B's event survived");
+}
+
+#[test]
+fn subscribing_is_per_surface_off_by_default_and_refuses_other_clients_surfaces() {
+    let mut s = service();
+    let (a, _) = create(&mut s, A, 100, 80);
+    paint(&mut s, A, a, 1);
+    s.step();
+    assert_eq!(poll(&mut s, A), None, "off by default");
+    assert_eq!(subscribe(&mut s, B, a, true), Err(err::ENOENT), "not B's surface");
+    assert_eq!(subscribe(&mut s, A, 999, true), Err(err::ENOENT));
+    subscribe(&mut s, A, a, true).unwrap();
+    subscribe(&mut s, A, a, false).unwrap();
+    s.out.land();
+    paint(&mut s, A, a, 2);
+    s.step();
+    assert_eq!(poll(&mut s, A), None, "switched off again");
+}
+
+#[test]
+fn a_present_with_nothing_to_show_is_still_reported() {
+    let mut s = service();
+    let (a, _) = create(&mut s, A, 100, 80);
+    subscribe(&mut s, A, a, true).unwrap();
+    paint(&mut s, A, a, 1);
+    s.step();
+    s.out.land();
+    s.step();
+    s.out.land();
+    poll(&mut s, A).expect("the first frame");
+    // present again without damage: no compose is needed, the client must still be paced
+    s.call(A, Request::Present { surface: a }).unwrap();
+    assert_eq!(s.step(), Step::Idle);
+    assert!(matches!(poll(&mut s, A), Some(Event::PresentDone { .. })));
+}
