@@ -413,7 +413,8 @@ else
       # The #840 bench image: the card is a zeroed RAM disk in PSRAM (no card driver runs, nothing touches the owner's card) and
       # fs-svc, built with its benchfmt feature, provisions it with the hybrid layout, then times a 256-sector read through the
       # block service and the first idle step. A prod kernel otherwise, the fs service alone in the table. Never release.
-      SLINK_FEATURES=benchfmt slink fs-svc 0 "" fs-svc-benchfmt
+      # Built for size (SLINK_SMALL, as sys-fs-bench): at prod's opt level the bench code no longer fits the place (#877).
+      SLINK_SMALL=1 SLINK_FEATURES=benchfmt slink fs-svc 0 "" fs-svc-benchfmt
       SYSTABLE=$PWD/$OUT/sysimg-sd-image.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-fs-image.json "$OUT"
       kernel sd-image esp32p4,kcold,blk,sd-image kernel-sd-image kcold
