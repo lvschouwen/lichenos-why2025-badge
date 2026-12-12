@@ -121,7 +121,7 @@ fails (`AGAIN`) instead of producing a key from anything weaker. The SDK defines
 
 ## Saving files (#877)
 `Fs::save_atomic(path, data)` keeps a file whole across a power cut or a full card: it checks the room first (`Fs::space`,
-the volume's free bytes; too little is `NOSPC` before anything is written), writes `<path>.tmp`, syncs, then renames it over
+the free bytes of the volume the path is on; too little is `NOSPC` before anything is written; EAGAIN, the volume not counted yet, lets the save go on), writes `<path>.tmp`, syncs, then renames it over
 `path` (on a volume that refuses to replace, it removes the old file and renames; `Fs::recover_atomic(path)` at the app's start
 finishes a cut in that gap). A failed write removes its temp. Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call).
 

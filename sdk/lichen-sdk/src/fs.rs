@@ -211,9 +211,16 @@ impl<O: Os> Fs<O> {
     pub fn save_atomic(&mut self, path: &str, data: &[u8]) -> Result<()> {
         let mut tmp = [0u8; PATH_MAX];
         let tmp = temp_path(path, &mut tmp)?;
-        let room = self.space(path)?;
-        if room.free_bytes < (data.len() as u64).saturating_add(u64::from(room.block_size)) {
-            return Err(Error::NOSPC);
+        // EAGAIN: the service has not counted the volume yet (it does so when idle): proceed, the write itself still fails
+        // cleanly with NOSPC on a full volume and the old file stays
+        match self.space(path) {
+            Ok(room) => {
+                if room.free_bytes < (data.len() as u64).saturating_add(u64::from(room.block_size)) {
+                    return Err(Error::NOSPC);
+                }
+            }
+            Err(Error::AGAIN) => {}
+            Err(e) => return Err(e),
         }
         self.write_file(tmp, data).inspect_err(|_| {
             let _ = self.remove(tmp); // a half-written temp is no use to anyone
@@ -595,6 +602,24 @@ mod tests {
         assert_eq!(fs.save_atomic("/sd/hi.dat", &[1u8; 600]), Err(Error::NOSPC));
         assert_eq!(v.borrow().files["/sd/hi.dat"], b"old", "the old file is whole");
         assert!(v.borrow().log.is_empty(), "no write at all");
+    }
+
+    /// #877: a service that has not counted its volume yet says EAGAIN; the save goes on to the write itself.
+    #[test]
+    fn an_uncounted_volume_does_not_stop_a_save() {
+        let os = MockOs::new();
+        os.serve(id::FS, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::StatFs { .. } => error(&h, crate::abi::err::EAGAIN),
+                Request::Open { .. } => error(&h, crate::abi::err::EIO),
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut fs = Fs::connect(&os).unwrap();
+        assert_eq!(fs.space("/sd"), Err(Error::AGAIN));
+        // the error is the write's own (the open), so the room check let it through
+        assert_eq!(fs.save_atomic("/sd/hi.dat", b"new"), Err(Error(crate::abi::err::EIO)));
     }
 
     #[test]

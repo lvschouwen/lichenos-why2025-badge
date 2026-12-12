@@ -70,6 +70,11 @@ pub trait Backend<'m, const FILES: usize>: Sized {
     fn sync(&mut self) -> Result<(), FsError>;
     /// Free space in bytes.
     fn free_space(&mut self) -> Result<u64, FsError>;
+    /// `(free, total)` bytes of the volume that holds `path`, from a count that is already known; never scans, so a
+    /// request can always afford it. `None` until an idle step has found the count (#877).
+    fn known_space(&mut self, _path: &str) -> Result<Option<(u64, u64)>, FsError> {
+        Ok(None)
+    }
 
     fn stat(&mut self, path: &str) -> Result<Stat, FsError>;
     /// Lists from `cursor` (0 = start) into `out`; `next` is the cursor to continue with when `out` filled.

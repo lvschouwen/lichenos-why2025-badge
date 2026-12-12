@@ -153,19 +153,34 @@ fn the_generic_never_writes_harness_passes_on_a_hybrid_card() {
 }
 
 #[test]
-fn the_idle_step_works_the_system_volume_only_and_never_writes() {
+fn the_idle_steps_find_both_free_counts_one_at_a_time_and_never_write() {
     let d = card();
     let mut token = HybridToken::new();
     let mut fs = Svc::mount(d.clone(), &mut token).unwrap();
     let w0 = d.writes();
-    assert!(fs.idle_step().unwrap());
+    let root = fs.grant("/", crate::Rights::READ).unwrap();
+    assert_eq!(fs.known_space(&root, "/data/x").unwrap(), None, "unknown before the idle steps; a request never scans");
+    assert_eq!(fs.known_space(&root, "/bulk/x").unwrap(), None);
+    assert!(fs.idle_step().unwrap(), "the system volume's pre-walk");
+    assert!(fs.known_space(&root, "/data/x").unwrap().is_some());
+    assert_eq!(fs.known_space(&root, "/bulk/x").unwrap(), None, "the FAT is still uncounted");
+    assert!(fs.idle_step().unwrap(), "the bulk volume's one scan");
     assert!(!fs.idle_step().unwrap());
     assert_eq!(d.writes(), w0);
-    // a FAT-only card has no system volume: nothing to do
+    // each path reports its own volume: the system one is small, the bulk one is the rest of the card
+    let (sys_free, sys_total) = fs.known_space(&root, "/data/x").unwrap().unwrap();
+    let (bulk_free, bulk_total) = fs.known_space(&root, "/bulk/x").unwrap().unwrap();
+    assert!(sys_free <= sys_total && bulk_free <= bulk_total);
+    assert_ne!(sys_total, bulk_total, "two volumes, two sizes");
+    // a FAT-only card counts its FAT once
     let f = Disk::blank(SECTORS);
     crate::format(f.clone()).unwrap();
     let mut token = HybridToken::new();
     let mut fat = Svc::mount(f.fork(), &mut token).unwrap();
+    let froot = fat.grant("/", crate::Rights::READ).unwrap();
+    assert_eq!(fat.known_space(&froot, "/x").unwrap(), None);
+    assert!(fat.idle_step().unwrap());
+    assert!(fat.known_space(&froot, "/x").unwrap().is_some());
     assert!(!fat.idle_step().unwrap());
 }
 

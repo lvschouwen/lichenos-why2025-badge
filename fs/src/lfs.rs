@@ -34,11 +34,13 @@ pub struct Store<D: BlockDevice> {
     /// one read per used block), so `free_space` answers from here and `idle_step` refreshes it.
     free: Option<u64>,
     free_stale: bool,
+    /// The volume's size in bytes, from the same walk.
+    total: u64,
 }
 
 impl<D: BlockDevice> Store<D> {
     fn attached(dev: D) -> Self {
-        Self { dev: Some(dev), refused_write: false, warm: false, free: None, free_stale: false }
+        Self { dev: Some(dev), refused_write: false, warm: false, free: None, free_stale: false, total: 0 }
     }
 
     fn dev(&mut self) -> Result<&mut D, Error> {
@@ -171,7 +173,7 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> LfsBackend<'m, D, FILES> 
         let (used, total) = self.run(|v| v.used_blocks())?;
         let free = u64::from(total.saturating_sub(used)) * u64::from(BLOCK);
         let store = self.vol.storage_mut();
-        (store.free, store.free_stale) = (Some(free), false);
+        (store.free, store.free_stale, store.total) = (Some(free), false, u64::from(total) * u64::from(BLOCK));
         Ok(free)
     }
 
@@ -251,6 +253,11 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
             return Ok(free);
         }
         self.walk_free()
+    }
+
+    fn known_space(&mut self, _path: &str) -> Result<Option<(u64, u64)>, FsError> {
+        let store = self.vol.storage();
+        Ok(store.free.map(|free| (free, store.total)))
     }
 
     fn idle_step(&mut self) -> Result<bool, FsError> {

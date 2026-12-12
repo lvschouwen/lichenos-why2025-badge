@@ -565,15 +565,19 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 v.sync_as(cap)?;
                 Reply::Synced
             }
-            // The free count of the volume the path is on (the path only has to be one the caller may stat): the engine's
-            // cached count where it keeps one (a LittleFS volume's last walk, FAT32's FSInfo). Blocks are card sectors
-            // (the volume's own total is not asked of the engine), so `free` never exceeds `blocks` on a sane card.
+            // The free room of the volume the path is on, from the count the engine already has: the request never
+            // scans (a FAT count is found by an idle step, a LittleFS one by its pre-walk), so while it is unknown the
+            // answer is EAGAIN. Blocks are 512-byte sectors of that volume.
             Request::StatFs { path } => {
                 let (ro, p) = app.route(path, first)?;
-                v.stat(pick(ro, cap, assets)?, p)?;
-                let sectors = self.medium.card().sectors;
-                let free = (v.free_space()? / SECTOR_BYTES).min(sectors);
-                Reply::StatFs(FsStat { block_size: SECTOR_BYTES as u32, blocks: sectors, free })
+                let Some((free, total)) = v.known_space(pick(ro, cap, assets)?, p)? else {
+                    return Err(Fail::Errno(err::EAGAIN));
+                };
+                Reply::StatFs(FsStat {
+                    block_size: SECTOR_BYTES as u32,
+                    blocks: total / SECTOR_BYTES,
+                    free: (free / SECTOR_BYTES).min(total / SECTOR_BYTES),
+                })
             }
             // CARD, PROVISION and CHECK are answered before the connection's capability is looked at (`handle`)
             Request::Card | Request::Provision { .. } | Request::Check { .. } => return Err(Fail::Errno(err::ENOTSUP)),

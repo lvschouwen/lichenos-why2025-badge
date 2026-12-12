@@ -686,9 +686,22 @@ fn statfs_reports_the_rooms_an_app_save_needs() {
             Err(e) => Err(e as isize),
         }
     };
+    assert_eq!(ask(&mut j, "/sd/data"), Err(err::EAGAIN), "unknown until an idle step counted it");
+    while j.srv.idle() {}
     let s = ask(&mut j, "/sd/data").unwrap();
     assert_eq!(s.block_size, 512);
     assert!(s.free > 0 && s.free <= s.blocks, "{s:?}");
+    // an app's room is the system volume's, not the bulk FAT's that the same card also has (its saves live on the former)
+    let sys = Peer { badge: 900, pid: 1, caps: 0, system: true };
+    let mut buf = [0u8; MSG_MAX];
+    let n = enc(&FsRequest::StatFs { path: "/sd/bulk" }, 3, &mut buf).unwrap();
+    let len = j.srv.serve(&sys, &mut buf, n);
+    let Ok(FsReply::StatFs(bulk)) = dec::<FsReply>(&buf[..len]).unwrap().1 else { panic!("bulk statfs") };
+    assert_ne!(s.blocks, bulk.blocks, "two volumes, two sizes: {s:?} {bulk:?}");
+    let n = enc(&FsRequest::StatFs { path: "/sd/data" }, 3, &mut buf).unwrap();
+    let len = j.srv.serve(&sys, &mut buf, n);
+    let Ok(FsReply::StatFs(sys_data)) = dec::<FsReply>(&buf[..len]).unwrap().1 else { panic!("data statfs") };
+    assert_eq!(sys_data.blocks, s.blocks, "the same volume however it is asked");
     // a path the app may not stat is refused as any other
     assert_eq!(ask(&mut j, "/sd/apps"), Err(err::EACCES));
 }

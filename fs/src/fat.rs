@@ -61,6 +61,9 @@ pub struct FatBackend<'m, D: BlockDevice, const FILES: usize> {
     fat: Volume<'m, D, FILES>,
     /// A close failed: the engine keeps that file's slot until a later sync succeeds (#630 review M1).
     needs_sync: bool,
+    /// The engine has counted the free clusters (one scan of the FAT, at an idle moment): after that its count is kept
+    /// up to date by every allocation, so asking is cheap. Before it, a request must not be the one to scan.
+    counted: bool,
 }
 
 impl<'m, D: BlockDevice, const FILES: usize> FatBackend<'m, D, FILES> {
@@ -118,7 +121,7 @@ impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for FatBackend<'
             FsError::Corrupt => MountError::Corrupt,
             other => MountError::Failed(other),
         })?;
-        Ok(Self { fat, needs_sync: false })
+        Ok(Self { fat, needs_sync: false, counted: false })
     }
 
     fn unmount(self) -> Result<D, FsError> {
@@ -133,6 +136,24 @@ impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for FatBackend<'
 
     fn free_space(&mut self) -> Result<u64, FsError> {
         Ok(mapped(self.fat.stats())?.free_bytes())
+    }
+
+    fn known_space(&mut self, _path: &str) -> Result<Option<(u64, u64)>, FsError> {
+        if !self.counted {
+            return Ok(None);
+        }
+        let s = mapped(self.fat.stats())?;
+        Ok(Some((s.free_bytes(), s.total_bytes())))
+    }
+
+    /// The one scan of the FAT that finds the free count, when nothing else waits.
+    fn idle_step(&mut self) -> Result<bool, FsError> {
+        if self.counted {
+            return Ok(false);
+        }
+        self.counted = true; // marked first: a scan that fails is not retried in a loop
+        mapped(self.fat.stats())?;
+        Ok(true)
     }
 
     fn stat(&mut self, path: &str) -> Result<Stat, FsError> {

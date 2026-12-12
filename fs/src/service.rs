@@ -215,6 +215,12 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         self.vol.sync()
     }
 
+    /// `(free, total)` bytes of the volume holding `path` (readable by `cap`), from a known count; `None` while unknown.
+    pub fn known_space(&mut self, cap: &Capability, path: &str) -> Result<Option<(u64, u64)>, FsError> {
+        check::<B, FILES>(cap, path, false, false)?;
+        self.vol.known_space(path)
+    }
+
     /// Free space of the volume in bytes.
     pub fn free_space(&mut self) -> Result<u64, FsError> {
         self.vol.free_space()

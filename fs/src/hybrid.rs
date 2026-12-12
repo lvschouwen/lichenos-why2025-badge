@@ -180,9 +180,24 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
     }
 
     fn idle_step(&mut self) -> Result<bool, FsError> {
-        match self.sys.as_mut() {
-            Some(s) => s.idle_step(),
+        if let Some(s) = self.sys.as_mut() {
+            if s.idle_step()? {
+                return Ok(true);
+            }
+        }
+        match self.bulk.as_mut() {
+            Some(b) => b.idle_step(),
             None => Ok(false),
+        }
+    }
+
+    /// The count of the volume `path` is on: a data directory is on the system volume, the rest on the bulk one.
+    fn known_space(&mut self, path: &str) -> Result<Option<(u64, u64)>, FsError> {
+        match (route(path), self.sys.as_mut(), self.bulk.as_mut()) {
+            (Route::Sys, Some(s), _) => s.known_space(path),
+            (Route::Bulk | Route::Root, _, Some(b)) => b.known_space(path),
+            (_, Some(s), None) => s.known_space(path),
+            _ => Err(FsError::NotFound),
         }
     }
 
