@@ -3,7 +3,7 @@
 //!
 //! **Nothing about the target is in the app.** The host and port come from `/sd/data/target` (the app's own directory, the
 //! card's `/data/nettool/target`): one line, `<host> <port> [cases]`, written before the run by the dev console's fs words.
-//! `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` and the network-shape rows `dual`, `only6` and `reconnect`
+//! `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` and the network-shape rows `dual`, `only6`, `reconnect` and `bulk`
 //! (default `any`); each is its own acceptance case: the
 //! name must resolve to an address of that family, and the TCP echo (or the UDP echo) is run against that very address.
 //! A missing file is a usage line and the interface report, then `RESULT NOT RUN` and an error exit.
@@ -124,6 +124,9 @@ enum Case {
     /// The access point goes away and comes back while this runs (the bench owner switches it off and on): the link must be
     /// seen down, then up with an address again, and an echo must work afterwards.
     Reconnect,
+    /// A TCP echo of `BULK_BYTES` of a known pattern, interleaved (a send, a receive), each byte checked where it lands: the
+    /// throughput and the link's drops under a stream, not a single packet.
+    Bulk,
 }
 
 fn case_of(name: &str) -> Option<Case> {
@@ -136,6 +139,7 @@ fn case_of(name: &str) -> Option<Case> {
         "dual" => Case::Dual,
         "only6" => Case::Only6,
         "reconnect" => Case::Reconnect,
+        "bulk" => Case::Bulk,
         _ => return None,
     })
 }
@@ -265,6 +269,89 @@ fn shape_case(net: &mut Net, t: &Target<'_>, only6: bool) -> Result<()> {
     Ok(())
 }
 
+/// The stream of the `bulk` row, and how long it may go without a single byte moving either way.
+const BULK_BYTES: usize = 256 * 1024;
+const BULK_STALL_MS: u64 = 10_000;
+const BULK_CHUNK: usize = 512;
+
+/// Byte `i` of the stream: not periodic within a segment, so a duplicated or shifted segment shows.
+fn pattern(i: usize) -> u8 {
+    (i.wrapping_mul(131).wrapping_add(i >> 8)) as u8
+}
+
+/// `bulk`: one TCP connection, `BULK_BYTES` out and back. The sender and the receiver take turns so the echo's buffers never
+/// deadlock; every received byte is compared with the pattern at its position. Prints the rate each way.
+fn bulk_case(net: &mut Net, t: &Target<'_>) -> Result<()> {
+    let addrs = net.lookup(t.host, Family::Any, TRIES, wait)?;
+    let addr = addrs.first().ok_or(Error::NOENT)?;
+    let s: Socket = net.tcp(if addr.is_ipv6() { Family::V6 } else { Family::V4 })?;
+    let r = bulk_on(net, s, addr, t.port);
+    let _ = net.close(s);
+    let _ = net.release(s);
+    r
+}
+
+fn bulk_on(net: &mut Net, s: Socket, addr: IpAddr, port: u16) -> Result<()> {
+    net.connect_addr(s, addr, port)?;
+    net.wait_for(TRIES, wait, |n| {
+        let st = n.status(s)?;
+        if let Some(e) = st.failed() {
+            return Err(e);
+        }
+        Ok(st.established().then_some(()))
+    })?;
+    let (mut sent, mut got) = (0usize, 0usize);
+    let t0 = now_ms();
+    let mut moved_at = t0;
+    let mut out = [0u8; BULK_CHUNK];
+    let mut back = [0u8; BULK_CHUNK];
+    while got < BULK_BYTES {
+        let mut moved = false;
+        if sent < BULK_BYTES {
+            let n = BULK_CHUNK.min(BULK_BYTES - sent);
+            for (k, b) in out[..n].iter_mut().enumerate() {
+                *b = pattern(sent + k);
+            }
+            match net.send(s, &out[..n]) {
+                Ok(k) if k > 0 => {
+                    sent += k;
+                    moved = true;
+                }
+                Ok(_) | Err(Error::AGAIN) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match net.recv(s, &mut back) {
+            Ok(0) => return Err(Error::PROTO),
+            Ok(k) => {
+                if back[..k].iter().enumerate().any(|(j, &b)| b != pattern(got + j)) {
+                    println!("nettool:   a byte differs near {got}");
+                    return Err(Error::PROTO);
+                }
+                got += k;
+                moved = true;
+            }
+            Err(Error::AGAIN) => {}
+            Err(e) => return Err(e),
+        }
+        if moved {
+            moved_at = now_ms();
+        } else if now_ms() - moved_at > BULK_STALL_MS {
+            println!("nettool:   stalled at {sent} sent, {got} back");
+            return Err(Error::TIMEDOUT);
+        } else {
+            wait();
+        }
+    }
+    let ms = (now_ms() - t0).max(1);
+    println!(
+        "nettool:   {} KiB out and back in {ms} ms, {} kbit/s each way",
+        BULK_BYTES / 1024,
+        BULK_BYTES as u64 * 8 / ms
+    );
+    Ok(())
+}
+
 /// How long the access point may take to be seen gone, and to be back with an address.
 const LOSS_SEEN_MS: u64 = 90_000;
 const BACK_MS: u64 = 180_000;
@@ -329,7 +416,7 @@ fn main(_: Args) -> Result<()> {
         Ok(t) => t,
         Err(_) => {
             println!(
-                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6,dual,only6,reconnect]' to /data/nettool/target on the card"
+                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6,dual,only6,reconnect,bulk]' to /data/nettool/target on the card"
             );
             println!("nettool: RESULT NOT RUN");
             return Err(Error::INVAL);
@@ -350,6 +437,7 @@ fn main(_: Args) -> Result<()> {
             Case::Dual => shape_case(&mut net, &t, false),
             Case::Only6 => shape_case(&mut net, &t, true),
             Case::Reconnect => reconnect_case(&mut net, &t),
+            Case::Bulk => bulk_case(&mut net, &t),
         };
         match r {
             Ok(()) => println!("nettool: case {name} PASS ({} ms)", now_ms() - t0),

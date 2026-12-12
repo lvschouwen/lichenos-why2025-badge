@@ -296,6 +296,14 @@ pub fn word(line: &str) {
                 apply(s, act);
                 kreplyln!("wifi join sent={}", act == Act::Join);
             }
+            Wifi::Net => {
+                let st = s.stats();
+                kreplyln!("wifi net rx={} tx={} dropped={} bad={}", st.net_rx, st.net_tx, st.net_dropped, st.net_bad);
+                match super::netlink::drops() {
+                    Some((rx, tx)) => kreplyln!("wifi net queue rx_dropped={rx} tx_dropped={tx}"),
+                    None => kreplyln!("wifi net queue none"),
+                }
+            }
             Wifi::Leave => {
                 let act = policy().want(false);
                 apply(s, act);

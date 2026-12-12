@@ -511,6 +511,7 @@ fn heartbeat() -> ! {
         con.put(b'\n');
     });
     let mut first = true;
+    let mut netlog = lichen_c6_sdio::stats::NetLog::new();
     loop {
         repeat_id_line(); // 10 s
         if core::mem::take(&mut first) {
@@ -577,6 +578,23 @@ fn heartbeat() -> ! {
         line.dec(IPC_MISSED.load(Relaxed));
         line.put(b'\n');
         threads::print(line.bytes());
+        // the Ethernet channel's counts (#870), only when something moved or dropped since the last line: no payload, no address
+        let now_ms = (ticks.saturating_mul(1000) / tick::HZ as u64) as u32;
+        if let Some(c) = netlog.due(now_ms, sdio::net_counters()) {
+            let mut l = lichen_c6_diag::Line::<96>::default();
+            l.puts("c6 net: tx=");
+            l.dec(c.tx);
+            l.puts(" rx=");
+            l.dec(c.rx);
+            l.puts(" drop_down=");
+            l.dec(c.drop_down);
+            l.puts(" drop_full=");
+            l.dec(c.drop_full);
+            l.puts(" notup=");
+            l.dec(c.notup);
+            l.put(b'\n');
+            threads::print(l.bytes());
+        }
     }
 }
 

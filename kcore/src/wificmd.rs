@@ -6,6 +6,8 @@
 //! - `wifi status`: the station's state, the last failure's kind (never a secret) and whether the P4 gave up;
 //! - `wifi join`: send the wanted network again (the credentials are the image's own, from the bench's host file; there is no
 //!   word that takes a passphrase) and clear a give-up;
+//! - `wifi net`: the Ethernet channel's counters on the P4 side (frames through the link session, frames the link or the frame
+//!   service dropped); the C6's own are its `c6 net:` log line;
 //! - `wifi leave`: send LEAVE and drop the wish.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +17,7 @@ pub enum Wifi {
     Status,
     Join,
     Leave,
+    Net,
 }
 
 pub fn is_wifi(line: &str) -> bool {
@@ -38,6 +41,7 @@ pub fn parse(line: &str) -> Result<Wifi, &'static str> {
         "status" => Ok(Wifi::Status),
         "join" => Ok(Wifi::Join),
         "leave" => Ok(Wifi::Leave),
+        "net" => Ok(Wifi::Net),
         _ => Err(BAD),
     }
 }
@@ -53,6 +57,7 @@ mod tests {
         assert_eq!(parse("wifi status"), Ok(Wifi::Status));
         assert_eq!(parse("wifi join"), Ok(Wifi::Join));
         assert_eq!(parse("wifi leave"), Ok(Wifi::Leave));
+        assert_eq!(parse("wifi net"), Ok(Wifi::Net));
         for bad in ["wifi", "wifi join lab secret", "wifi join lab", "wifi scan now", "wifi connect", "wifi  scan"] {
             assert!(parse(bad).is_err(), "{bad}");
         }

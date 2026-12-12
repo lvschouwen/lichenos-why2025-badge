@@ -28,14 +28,14 @@ use lichen_link::{
 
 /// One frame buffer: a whole link frame, and the buffer size the P4's `essl::Link::new` is told (both ends share it).
 pub const FRAME_BUF: usize = MAX_FRAME;
-pub const RX_BUFS: usize = 13;
+pub const RX_BUFS: usize = 15;
 pub const TX_BUFS: usize = 6;
 /// What this end can receive per channel before it grants more: the P4 may have this many frames outstanding.
 /// Wi-Fi (#770) takes one: its bodies are copied out at once, so one buffer keeps up.
 pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 0, 1, 0, 0, NET_Q as u16];
 /// Ethernet frames (#870) the P4 may have outstanding, each held in its receive buffer until the radio takes it; and frames
 /// queued toward the P4 (copied: the radio thread hands them over with `put_net`).
-pub const NET_Q: usize = 2;
+pub const NET_Q: usize = 4;
 pub const WINDOW: u16 = 4;
 pub const HEARTBEAT_MS: u32 = 1000;
 /// Silence from the P4 for this long (at least twice the heartbeat interval) declares it lost.
@@ -591,7 +591,7 @@ impl<B: Backlight> Engine<B> {
             return Some(Channel::Net);
         }
         if !self.net_up {
-            Stats::bump(&mut self.stats.net_dropped);
+            Stats::bump(&mut self.stats.net_drop_down);
             self.net_notup = !self.net_notup_sent;
             return Some(Channel::Net);
         }
@@ -600,7 +600,7 @@ impl<B: Backlight> Engine<B> {
             *keep = true;
             None
         } else {
-            Stats::bump(&mut self.stats.net_dropped);
+            Stats::bump(&mut self.stats.net_drop_full);
             Some(Channel::Net)
         }
     }
@@ -642,7 +642,12 @@ impl<B: Backlight> Engine<B> {
     /// The radio side: a frame received on the station, to go to the host. False: dropped (the station is down, the frame has a
     /// bad length, or the queue is full: tail drop).
     pub fn put_net(&mut self, frame: &[u8]) -> bool {
-        if !self.net_up || lichen_link::net::check_frame(frame).is_err() {
+        if !self.net_up {
+            Stats::bump(&mut self.stats.net_drop_down);
+            return false;
+        }
+        if lichen_link::net::check_frame(frame).is_err() {
+            Stats::bump(&mut self.stats.net_bad);
             return false;
         }
         let mut slot = NetSlot { len: frame.len() as u16, data: [0; lichen_link::net::MAX_ETH] };
@@ -651,7 +656,7 @@ impl<B: Backlight> Engine<B> {
         }
         let ok = self.net_out.push(slot).is_ok();
         if !ok {
-            Stats::bump(&mut self.stats.net_dropped);
+            Stats::bump(&mut self.stats.net_drop_full);
         }
         ok
     }
@@ -841,7 +846,7 @@ impl<B: Backlight> Engine<B> {
                     let n = self.link.send(Channel::Net, &lichen_link::net::NOT_UP, out).ok()?;
                     self.net_notup = false;
                     self.net_notup_sent = true;
-                    Stats::bump(&mut self.stats.net_tx);
+                    Stats::bump(&mut self.stats.net_notup);
                     return Some(n);
                 }
                 let slot = self.net_out.peek()?;

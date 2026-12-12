@@ -86,6 +86,11 @@ pub struct NetLinkSvc<H: Host, const RX: usize, const TX: usize> {
 }
 
 impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
+    /// Frames dropped for a full queue since boot: `(from the C6, to the C6)` (the sys-dev word `wifi net` prints them).
+    pub const fn dropped(&self) -> (u32, u32) {
+        (self.rx_dropped, self.tx_dropped)
+    }
+
     pub const fn new(host: H) -> Self {
         NetLinkSvc {
             host,

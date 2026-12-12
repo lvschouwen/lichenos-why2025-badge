@@ -729,26 +729,43 @@ fn eth(n: usize, tag: u8) -> Vec<u8> {
 
 #[test]
 fn ethernet_frames_from_the_host_wait_in_their_buffers_for_the_radio_and_return_their_credit_when_taken() {
+    use crate::engine::NET_Q;
     let mut s = Sim::up();
     s.eng.set_net_up(true);
-    let (a, b) = (eth(1514, 1), eth(60, 2));
-    s.send(Channel::Net, &a).unwrap();
-    s.pump();
-    s.send(Channel::Net, &b).unwrap();
-    s.pump();
-    // the host's two credits are both out: the third frame waits for the radio
+    let frames: Vec<Vec<u8>> = (0..NET_Q).map(|i| eth(if i == 0 { 1514 } else { 60 + i }, i as u8 + 1)).collect();
+    for f in &frames {
+        s.send(Channel::Net, f).unwrap();
+        s.pump();
+    }
+    // every credit of the host is out: the next frame waits for the radio
     assert_eq!(s.host.tx_credit(Channel::Net), 0);
-    assert!(matches!(s.send(Channel::Net, &eth(60, 3)), Err(SendError::WouldBlock(_))));
-    assert_eq!(s.eng.net_front(&s.bufs), Some(&a[..]));
-    s.eng.net_pop();
-    s.pump();
-    assert_eq!(s.eng.net_front(&s.bufs), Some(&b[..]), "in order");
-    assert_eq!(s.host.tx_credit(Channel::Net), 1, "the taken frame's credit came back");
-    s.eng.net_pop();
-    s.pump();
-    assert_eq!((s.eng.net_front(&s.bufs), s.host.tx_credit(Channel::Net)), (None, 2));
-    assert_eq!((s.eng.stats.net_rx, s.eng.stats.net_dropped, s.eng.stats.net_bad), (2, 0, 0));
+    assert!(matches!(s.send(Channel::Net, &eth(60, 99)), Err(SendError::WouldBlock(_))));
+    for (i, f) in frames.iter().enumerate() {
+        assert_eq!(s.eng.net_front(&s.bufs), Some(&f[..]), "in order, frame {i}");
+        s.eng.net_pop();
+        s.pump();
+        assert_eq!(s.host.tx_credit(Channel::Net), i as u16 + 1, "the taken frame's credit came back");
+    }
+    assert_eq!((s.eng.net_front(&s.bufs), s.host.tx_credit(Channel::Net)), (None, NET_Q as u16));
+    assert_eq!((s.eng.stats.net_rx, s.eng.stats.net_drop_down, s.eng.stats.net_drop_full), (NET_Q as u32, 0, 0));
+    assert_eq!(s.eng.stats.net().tx, NET_Q as u32);
     s.assert_books();
+}
+
+#[test]
+fn a_burst_of_four_frames_from_the_host_is_all_kept() {
+    // the defect that raised the queue: three frames in a burst lost the third at depth two
+    let mut s = Sim::up();
+    s.eng.set_net_up(true);
+    for i in 0..4u8 {
+        s.send(Channel::Net, &eth(100, i)).unwrap();
+        s.pump();
+    }
+    for i in 0..4u8 {
+        assert_eq!(s.eng.net_front(&s.bufs), Some(&eth(100, i)[..]), "frame {i}");
+        s.eng.net_pop();
+    }
+    assert_eq!(s.eng.stats.net().drop_full, 0);
 }
 
 #[test]
@@ -761,30 +778,44 @@ fn a_frame_while_the_station_is_down_is_dropped_with_one_not_up_per_down_period(
     let got = s.take();
     let signals = got.iter().filter(|g| **g == Got::Data(Channel::Net, vec![1])).count();
     assert_eq!(signals, 1, "{got:?}");
-    assert_eq!((s.eng.stats.net_rx, s.eng.stats.net_dropped), (0, 2));
-    assert_eq!(s.host.tx_credit(Channel::Net), 2, "dropped frames return their credit at once");
+    assert_eq!((s.eng.stats.net_rx, s.eng.stats.net_drop_down, s.eng.stats.net_drop_full), (0, 2, 0));
+    assert_eq!(s.eng.stats.net().notup, 1, "one signal for the down period");
+    assert_eq!(
+        s.host.tx_credit(Channel::Net),
+        crate::engine::NET_Q as u16,
+        "dropped frames return their credit at once"
+    );
     // a new down period signals again
     s.eng.set_net_up(true);
     s.eng.set_net_up(false);
     s.send(Channel::Net, &eth(60, 3)).unwrap();
     s.pump();
     assert_eq!(s.take().iter().filter(|g| **g == Got::Data(Channel::Net, vec![1])).count(), 1);
+    assert_eq!(s.eng.stats.net().notup, 2);
     s.assert_books();
 }
 
 #[test]
 fn frames_from_the_radio_reach_the_host_whole_and_in_order() {
+    use crate::engine::NET_Q;
     let mut s = Sim::up();
     assert!(!s.eng.put_net(&eth(60, 1)), "the station is down: nothing queues");
+    assert_eq!(s.eng.stats.net().drop_down, 1);
     s.eng.set_net_up(true);
-    let (a, b) = (eth(1514, 7), eth(300, 8));
-    assert!(s.eng.put_net(&a) && s.eng.put_net(&b));
-    assert!(!s.eng.put_net(&eth(60, 9)), "the queue of two is full: tail drop");
+    let mut want = Vec::new();
+    for i in 0..NET_Q {
+        let f = eth(if i == 0 { 1514 } else { 300 + i }, 7 + i as u8);
+        assert!(s.eng.put_net(&f));
+        want.push(Got::Data(Channel::Net, f));
+    }
+    assert!(!s.eng.put_net(&eth(60, 9)), "the queue is full: tail drop");
+    assert_eq!(s.eng.stats.net().drop_full, 1);
     assert!(!s.eng.put_net(&[0u8; 13]) && !s.eng.put_net(&[0u8; 1515]));
+    assert_eq!(s.eng.stats.net_bad, 2, "a bad length from the radio is counted, not silent");
     s.pump();
     let got: Vec<_> = s.take().into_iter().filter(|g| matches!(g, Got::Data(Channel::Net, _))).collect();
-    assert_eq!(got, vec![Got::Data(Channel::Net, a), Got::Data(Channel::Net, b)]);
-    assert_eq!(s.eng.stats.net_tx, 2);
+    assert_eq!(got, want);
+    assert_eq!((s.eng.stats.net_tx, s.eng.stats.net().rx), (NET_Q as u32, NET_Q as u32));
     s.assert_books();
 }
 
@@ -797,7 +828,7 @@ fn a_net_body_that_is_not_a_frame_is_refused_and_its_credit_returned() {
     s.send(Channel::Net, &[1, 0]).unwrap();
     s.pump();
     assert_eq!((s.eng.stats.net_bad, s.eng.net_front(&s.bufs)), (2, None));
-    assert_eq!(s.host.tx_credit(Channel::Net), 2);
+    assert_eq!(s.host.tx_credit(Channel::Net), crate::engine::NET_Q as u16);
     s.assert_books();
 }
 

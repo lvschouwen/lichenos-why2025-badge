@@ -85,6 +85,16 @@ pub fn closed(c: &ConnInfo) {
     }
 }
 
+/// Frames dropped for a full queue: `(from the C6, to the C6)`; `None` before net-svc first took the queues.
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn drops() -> Option<(u32, u32)> {
+    if PTR.load(Relaxed) == 0 {
+        return None;
+    }
+    svc().map(|s| s.dropped())
+}
+
 /// Whether the link should be polled at full speed now.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn hot(now_ms: u32) -> bool {

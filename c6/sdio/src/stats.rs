@@ -32,12 +32,15 @@ pub struct Stats {
     /// Wi-Fi channel bodies taken (#770), and the ones refused (unknown kind, bad length, invalid credentials).
     pub wifi_reqs: u32,
     pub wifi_bad: u32,
-    /// The Ethernet channel (#870): frames to the radio, frames dropped (no station or no room), bodies refused, frames and NOT_UP
-    /// signals to the host. Not in the diag line (its field set is pinned).
+    /// The Ethernet channel (#870), not in the diag line (its field set is pinned; `NetLog` prints them): frames accepted from
+    /// the host for the radio, bodies refused, frames sent to the host, NOT_UP signals sent, and frames dropped because the
+    /// station was down (either direction) or a queue was full (either direction, tail drop).
     pub net_rx: u32,
-    pub net_dropped: u32,
     pub net_bad: u32,
     pub net_tx: u32,
+    pub net_notup: u32,
+    pub net_drop_down: u32,
+    pub net_drop_full: u32,
     pub peer_lost: u32,
     pub up: u32,
     pub resyncs: u32,
@@ -72,5 +75,85 @@ impl Stats {
         put("sd_up", self.up);
         put("sd_resync", self.resyncs);
         put("sd_hwerr", self.hw_desc.saturating_add(self.hw_ovf).saturating_add(self.hw_udf));
+    }
+}
+
+/// The Ethernet channel's counters as the C6 log line says them, from the air's side: `tx` frames the radio was given to send,
+/// `rx` frames it received and passed to the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetCounters {
+    pub tx: u32,
+    pub rx: u32,
+    pub drop_down: u32,
+    pub drop_full: u32,
+    pub notup: u32,
+}
+
+impl Stats {
+    pub fn net(&self) -> NetCounters {
+        NetCounters {
+            tx: self.net_rx,
+            rx: self.net_tx,
+            drop_down: self.net_drop_down,
+            drop_full: self.net_drop_full,
+            notup: self.net_notup,
+        }
+    }
+}
+
+/// How often the Ethernet counters may be logged and when: at most once per `PERIOD_MS`, and only when something changed since
+/// the last line, so an idle badge prints nothing. The line carries counts only (no payload, no address).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetLog {
+    last: NetCounters,
+    next_ms: u32,
+    started: bool,
+}
+
+impl NetLog {
+    pub const PERIOD_MS: u32 = 10_000;
+
+    pub const fn new() -> Self {
+        NetLog { last: NetCounters { tx: 0, rx: 0, drop_down: 0, drop_full: 0, notup: 0 }, next_ms: 0, started: false }
+    }
+
+    /// The counters to print now, or `None`. `now_ms` wraps.
+    pub fn due(&mut self, now_ms: u32, c: NetCounters) -> Option<NetCounters> {
+        if c == self.last || (self.started && now_ms.wrapping_sub(self.next_ms) >= 1 << 31) {
+            return None;
+        }
+        self.started = true;
+        self.last = c;
+        self.next_ms = now_ms.wrapping_add(Self::PERIOD_MS);
+        Some(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_only_when_something_changed_and_at_most_every_ten_seconds() {
+        let mut l = NetLog::new();
+        let idle = NetCounters::default();
+        assert_eq!(l.due(0, idle), None, "nothing happened: nothing printed");
+        let a = NetCounters { tx: 3, rx: 5, ..idle };
+        assert_eq!(l.due(1_000, a), Some(a));
+        let b = NetCounters { rx: 6, ..a };
+        assert_eq!(l.due(5_000, b), None, "inside the period");
+        assert_eq!(l.due(11_000, b), Some(b));
+        assert_eq!(l.due(30_000, b), None, "unchanged");
+        // the 32-bit clock wraps
+        let mut w = NetLog::new();
+        assert!(w.due(u32::MAX - 100, a).is_some());
+        assert_eq!(w.due(u32::MAX - 50, b), None);
+        assert!(w.due(10_000, b).is_some());
+    }
+
+    #[test]
+    fn the_counters_are_the_airs_view_of_the_links() {
+        let s = Stats { net_rx: 7, net_tx: 9, net_notup: 2, net_drop_down: 3, net_drop_full: 4, ..Stats::default() };
+        assert_eq!(s.net(), NetCounters { tx: 7, rx: 9, drop_down: 3, drop_full: 4, notup: 2 });
     }
 }

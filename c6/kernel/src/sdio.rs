@@ -507,6 +507,11 @@ pub fn net_put(frame: &[u8]) -> bool {
     threads::irq_off(|| engine().put_net(frame))
 }
 
+/// The Ethernet channel's counters (#870), for the heartbeat's `c6 net:` line.
+pub fn net_counters() -> lichen_c6_sdio::stats::NetCounters {
+    threads::irq_off(|| engine().stats.net())
+}
+
 /// The SDIO path's diag fields (`Engine::diag_fields`), for the diag line's tail.
 pub fn diag_tail() -> ([(&'static str, u32); lichen_c6_diag::TAIL_MAX], usize) {
     threads::irq_off(|| {
