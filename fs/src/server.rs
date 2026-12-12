@@ -36,7 +36,9 @@ use app::App;
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at, encode_error, Header, Kind, MSG_MAX};
 use lichen_abi::svc::blk::APP_MAX;
-use lichen_abi::svc::fs::{self, open, Card, DirEntry, FileKind, Reply, Request, Stat, Whence, IO_MAX, PATH_MAX};
+use lichen_abi::svc::fs::{
+    self, open, Card, DirEntry, FileKind, FsStat, Reply, Request, Stat, Whence, IO_MAX, PATH_MAX,
+};
 use lichen_abi::svc::id;
 pub use maint::{crc32, CardLayout, FileSum, Source, CARD_LAYOUT};
 
@@ -554,12 +556,18 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 v.sync_as(cap)?;
                 Reply::Synced
             }
-            // The free count needs FSInfo or a walk of the whole FAT, which core 0 must not do in a request (v2
-            // #473: a full walk starved it for seconds). Later with a stepped count.
-            // CARD, PROVISION and CHECK are answered before the connection's capability is looked at (`handle`)
-            Request::StatFs { .. } | Request::Card | Request::Provision { .. } | Request::Check { .. } => {
-                return Err(Fail::Errno(err::ENOTSUP))
+            // The free count of the volume the path is on (the path only has to be one the caller may stat): the engine's
+            // cached count where it keeps one (a LittleFS volume's last walk, FAT32's FSInfo). Blocks are card sectors
+            // (the volume's own total is not asked of the engine), so `free` never exceeds `blocks` on a sane card.
+            Request::StatFs { path } => {
+                let (ro, p) = app.route(path, first)?;
+                v.stat(pick(ro, cap, assets)?, p)?;
+                let sectors = self.medium.card().sectors;
+                let free = (v.free_space()? / SECTOR_BYTES).min(sectors);
+                Reply::StatFs(FsStat { block_size: SECTOR_BYTES as u32, blocks: sectors, free })
             }
+            // CARD, PROVISION and CHECK are answered before the connection's capability is looked at (`handle`)
+            Request::Card | Request::Provision { .. } | Request::Check { .. } => return Err(Fail::Errno(err::ENOTSUP)),
         })
     }
 }
@@ -589,6 +597,9 @@ macro_rules! either {
     }};
 }
 use either;
+
+/// The unit `StatFs` counts in.
+const SECTOR_BYTES: u64 = 512;
 
 /// An op's failure: the engine's, or a protocol errno.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

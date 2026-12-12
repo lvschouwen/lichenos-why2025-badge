@@ -646,6 +646,29 @@ fn an_app_reads_its_own_assets_read_only_and_nothing_else_under_apps() {
 }
 
 #[test]
+fn statfs_reports_the_rooms_an_app_save_needs() {
+    let mut j = jobs_rig(true);
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    j.card.borrow_mut().apps = std::vec![(21, "alpha")];
+    let ask = |j: &mut Jobs, path| {
+        let peer = Peer { badge: 21, pid: 21, caps: 0, system: false };
+        let mut buf = [0u8; MSG_MAX];
+        let n = enc(&FsRequest::StatFs { path }, 3, &mut buf).unwrap();
+        let len = j.srv.serve(&peer, &mut buf, n);
+        match dec::<FsReply>(&buf[..len]).unwrap().1 {
+            Ok(FsReply::StatFs(s)) => Ok(s),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e as isize),
+        }
+    };
+    let s = ask(&mut j, "/sd/data").unwrap();
+    assert_eq!(s.block_size, 512);
+    assert!(s.free > 0 && s.free <= s.blocks, "{s:?}");
+    // a path the app may not stat is refused as any other
+    assert_eq!(ask(&mut j, "/sd/apps"), Err(err::EACCES));
+}
+
+#[test]
 fn a_power_off_flushes_an_open_file_and_then_takes_no_write() {
     let mut r = rig(true);
     let f = file(call(&mut r.srv, FsRequest::Open { path: "/sd/open.txt", flags: CREATE }));
