@@ -1,4 +1,5 @@
-//! What an installed app sees of the card (#634, #838): its own data directory, and nothing it can name beside it.
+//! What an installed app sees of the card (#634, #838, #877): its own data directory, its own read-only assets, and nothing
+//! it can name beside them.
 //!
 //! The kernel says which installed app a pid is (`Medium::app_of`); nothing the app sends does. Its `/sd/data` is the
 //! volume's `/data/<id>`, made at its first request, and its capability's prefix is that directory, so a path is checked
@@ -11,6 +12,10 @@ use lichen_abi::svc::blk::APP_MAX;
 
 /// Where every app's private directory lives, and the name an app sees its own under.
 const DATA: &str = "/data";
+
+/// The app's read-only assets, as the volume's `/apps/<id>/assets` (put there by the installer), seen as `/sd/assets`.
+const ASSETS: &str = "assets";
+const APPS: &str = "/apps";
 
 /// The installed app behind a connection; empty for a connection the policy admitted.
 #[derive(Clone, Copy)]
@@ -47,16 +52,46 @@ impl App {
         core::str::from_utf8(&out[..n]).map_err(|_| Fail::Errno(err::EINVAL))
     }
 
-    /// The volume path of the app path `path`: a policy peer's as it is, an app's rebased (EACCES outside `/sd/data`).
-    pub(super) fn resolve<'a>(&self, path: &'a str, out: &'a mut [u8; MAX_PATH]) -> Result<&'a str, Fail> {
+    /// `/apps/<id>/assets` followed by `rest` (empty, or starting with `/`).
+    fn join_assets<'a>(&self, rest: &str, out: &'a mut [u8; MAX_PATH]) -> Result<&'a str, Fail> {
+        let mut n = 0;
+        let id = &self.id[..self.len as usize];
+        for part in [APPS.as_bytes(), b"/", id, b"/", ASSETS.as_bytes(), rest.as_bytes()] {
+            let slot = out.get_mut(n..n + part.len()).ok_or(Fail::Errno(err::ENAMETOOLONG))?;
+            slot.copy_from_slice(part);
+            n += part.len();
+        }
+        core::str::from_utf8(&out[..n]).map_err(|_| Fail::Errno(err::EINVAL))
+    }
+
+    /// Like `resolve`, and says which of the app's two capabilities the path belongs to: `true` for `/sd/assets` (the
+    /// read-only one). The id in the path is always this connection's own, from the kernel's attestation.
+    pub(super) fn route<'a>(&self, path: &'a str, out: &'a mut [u8; MAX_PATH]) -> Result<(bool, &'a str), Fail> {
         let p = volume_path(path)?;
         if !self.is_some() {
-            return Ok(p);
+            return Ok((false, p));
         }
-        match p.strip_prefix(DATA) {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => self.join(rest, out),
+        let under = |name: &str| match p.strip_prefix(name) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => Some(rest),
+            _ => None,
+        };
+        if let Some(rest) = under(DATA) {
+            return self.join(rest, out).map(|p| (false, p));
+        }
+        match p.strip_prefix('/').and_then(|q| q.strip_prefix(ASSETS)) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => self.join_assets(rest, out).map(|p| (true, p)),
             _ => Err(Fail::Errno(err::EACCES)),
         }
+    }
+
+    /// The app's read-only capability on its assets directory (which need not exist: opening then says ENOENT).
+    pub(super) fn grant_assets<'m, B: Backend<'m, FILES>, const FILES: usize>(
+        &self,
+        v: &mut FsService<'m, B, FILES>,
+    ) -> Result<Capability, Fail> {
+        let mut buf = [0u8; MAX_PATH];
+        let dir = self.join_assets("", &mut buf)?;
+        Ok(v.grant(dir, Rights::READ)?)
     }
 
     /// The app's capability on `v`, its directory made if it is not there.

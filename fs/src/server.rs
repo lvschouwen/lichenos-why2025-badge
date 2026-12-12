@@ -161,10 +161,12 @@ struct Conn {
     /// The mount this capability was granted on (`Server::mounts`).
     mount: u32,
     cap: Option<Capability>,
+    /// An installed app's read-only capability on its own assets (#877); granted with `cap`, ended with it.
+    assets: Option<Capability>,
     /// The installed app, for a connection the policy has no scope for.
     app: App,
 }
-const CONN0: Conn = Conn { used: false, badge: 0, mount: 0, cap: None, app: App::NONE };
+const CONN0: Conn = Conn { used: false, badge: 0, mount: 0, cap: None, assets: None, app: App::NONE };
 
 /// An open directory: its volume path, where the listing is, and its owner.
 #[derive(Clone, Copy)]
@@ -357,6 +359,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         }
         for c in self.conns.iter_mut() {
             c.cap = None;
+            c.assets = None;
         }
         self.dirs = [None; DIRS];
     }
@@ -396,13 +399,13 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         };
         let i = self.slot_of(c)?;
         let v = self.volume()?;
-        let cap = match policy {
-            Some((prefix, rights)) => v.grant(prefix, rights).map_err(errno)?,
-            None => app.grant(v).map_err(Fail::errno)?,
+        let (cap, assets) = match policy {
+            Some((prefix, rights)) => (v.grant(prefix, rights).map_err(errno)?, None),
+            None => (app.grant(v).map_err(Fail::errno)?, Some(app.grant_assets(v).map_err(Fail::errno)?)),
         };
         let mounts = self.mounts;
         let conn = &mut self.conns[i];
-        (conn.cap, conn.mount, conn.app) = (Some(cap), mounts, app);
+        (conn.cap, conn.assets, conn.mount, conn.app) = (Some(cap), assets, mounts, app);
         Ok(i)
     }
 
@@ -454,11 +457,13 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     fn op<'s>(&mut self, i: usize, req: Request<'_>, s: &'s mut Scratch) -> Result<Reply<'s>, Fail> {
         let app = self.conns[i].app;
         let cap = self.conns[i].cap.as_ref().ok_or(Fail::Errno(err::EACCES))?;
+        let assets = self.conns[i].assets.as_ref();
         let v = self.vol.as_mut().ok_or(Fail::Errno(err::ENODEV))?;
         let [first, second] = &mut s.paths;
         Ok(match req {
             Request::Open { path, flags } if flags & open::DIR != 0 => {
-                let p = app.resolve(path, first)?;
+                let (ro, p) = app.route(path, first)?;
+                let cap = pick(ro, cap, assets)?;
                 if flags & !(open::DIR | open::READ) != 0 {
                     return Err(Fail::Errno(err::EINVAL));
                 }
@@ -469,7 +474,8 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Opened { file: id }
             }
             Request::Open { path, flags } => {
-                let h = v.open(cap, app.resolve(path, first)?, open_mode(flags)?)?;
+                let (ro, p) = app.route(path, first)?;
+                let h = v.open(pick(ro, cap, assets)?, p, open_mode(flags)?)?;
                 Reply::Opened { file: h.to_raw() }
             }
             Request::Close { file } if file & DIR_BIT != 0 => {
@@ -478,16 +484,19 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Closed
             }
             Request::Close { file } => {
-                v.close(cap, handle(file)?)?;
+                let h = handle(file)?;
+                either!(cap, assets, |c| v.close(c, h))?;
                 Reply::Closed
             }
             Request::Read { file, len } => {
                 let buf = &mut s.data[..len as usize];
-                let n = v.read(cap, handle(file)?, buf)?;
+                let h = handle(file)?;
+                let n = either!(cap, assets, |c| v.read(c, h, buf))?;
                 Reply::Data { data: &s.data[..n] }
             }
             Request::Write { file, data } => {
-                let n = v.write(cap, handle(file)?, data)?;
+                let h = handle(file)?;
+                let n = either!(cap, assets, |c| v.write(c, h, data))?;
                 Reply::Written { len: n as u16 }
             }
             Request::Seek { file, whence, offset } => {
@@ -496,10 +505,12 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                     Whence::Cur => SeekFrom::Current(offset),
                     Whence::End => SeekFrom::End(offset),
                 };
-                Reply::Sought { pos: v.seek(cap, handle(file)?, to)? }
+                let h = handle(file)?;
+                Reply::Sought { pos: either!(cap, assets, |c| v.seek(c, h, to))? }
             }
             Request::Stat { path } => {
-                let st = v.stat(cap, app.resolve(path, first)?)?;
+                let (ro, p) = app.route(path, first)?;
+                let st = v.stat(pick(ro, cap, assets)?, p)?;
                 let kind = if st.kind == crate::FileKind::Dir { FileKind::Dir } else { FileKind::File };
                 Reply::Stat(Stat { kind, size: st.size, mtime: 0 })
             }
@@ -508,7 +519,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 let Some(slot) = self.dirs[d].as_mut() else { return Err(Fail::Errno(err::EBADF)) };
                 let Some(cursor) = slot.cursor else { return Ok(Reply::Entry(None)) };
                 let path = core::str::from_utf8(&slot.path[..slot.len as usize]).map_err(|_| Fail::Errno(err::EIO))?;
-                let got = v.readdir(cap, path, cursor, &mut s.entry)?;
+                // a listing of the assets directory was opened with the assets capability
+                let ro = path.starts_with("/apps/");
+                let got = v.readdir(pick(ro, cap, assets)?, path, cursor, &mut s.entry)?;
                 slot.cursor = got.next;
                 if got.count == 0 {
                     slot.cursor = None;
@@ -520,15 +533,21 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Entry(Some(DirEntry { name, kind, size: e.size, truncated }))
             }
             Request::MkDir { path } => {
-                v.mkdir(cap, app.resolve(path, first)?)?;
+                let (ro, p) = app.route(path, first)?;
+                v.mkdir(pick(ro, cap, assets)?, p)?;
                 Reply::Made
             }
             Request::Rename { from, to } => {
-                v.rename(cap, app.resolve(from, first)?, app.resolve(to, second)?)?;
+                let ((ro_a, a), (ro_b, b)) = (app.route(from, first)?, app.route(to, second)?);
+                if ro_a != ro_b {
+                    return Err(Fail::Errno(err::EACCES)); // never across the two scopes
+                }
+                v.rename(pick(ro_a, cap, assets)?, a, b)?;
                 Reply::Renamed
             }
             Request::Remove { path } => {
-                v.remove(cap, app.resolve(path, first)?)?;
+                let (ro, p) = app.route(path, first)?;
+                v.remove(pick(ro, cap, assets)?, p)?;
                 Reply::Removed
             }
             Request::Sync => {
@@ -544,6 +563,32 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         })
     }
 }
+
+/// The capability for a routed path: the read-only assets one (`ro`), or the app's own. A peer without assets (a policy
+/// peer, whose paths never route to `true`) has none to give.
+fn pick<'c>(ro: bool, cap: &'c Capability, assets: Option<&'c Capability>) -> Result<&'c Capability, Fail> {
+    if ro {
+        assets.ok_or(Fail::Errno(err::EACCES))
+    } else {
+        Ok(cap)
+    }
+}
+
+/// An op on an open handle: the handle belongs to whichever capability opened it (the engine answers `BadHandle` to
+/// the other), so the app's own is tried first and its assets one second.
+macro_rules! either {
+    ($cap:expr, $assets:expr, |$c:ident| $e:expr) => {{
+        let first = {
+            let $c = $cap;
+            $e
+        };
+        match (first, $assets) {
+            (Err(FsError::BadHandle), Some($c)) => $e,
+            (r, _) => r,
+        }
+    }};
+}
+use either;
 
 /// An op's failure: the engine's, or a protocol errno.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -681,6 +726,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     pub fn closed(&mut self, badge: u32) {
         let Some(i) = self.conns.iter().position(|c| c.used && c.badge == badge) else { return };
         let cap = self.conns[i].cap.take();
+        let assets = self.conns[i].assets.take();
         self.conns[i] = CONN0;
         for d in self.dirs.iter_mut() {
             if d.is_some_and(|s| s.conn as usize == i) {
@@ -691,6 +737,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             // A failed close leaves its slot to the engine's next sync (lichen-fs `reclaim`); a failing device shows in
             // the callers' requests, which `note` books.
             let _ = v.revoke(cap);
+            if let Some(a) = assets {
+                let _ = v.revoke(a);
+            }
         }
     }
 

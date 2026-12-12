@@ -543,6 +543,108 @@ fn an_installed_app_sees_its_own_data_directory_and_nothing_else() {
     assert_eq!(j.srv.sum("/data/alpha/s").unwrap().len, 7);
 }
 
+/// An installer's put of `data` at `path` (any volume path), as the kernel's jobs do it.
+fn put(j: &mut Jobs, path: &str, data: &[u8]) {
+    j.run(|q, staging| {
+        q.begin_put(data.len() as u32, staging.len(), path).unwrap();
+        q.push(staging, data).unwrap();
+        q.commit(staging, &[0; 32], |_| [0; 32]).unwrap();
+    });
+}
+
+fn read_all(j: &mut Jobs, pid: u32, path: &str) -> Result<Vec<u8>, isize> {
+    let (f, _) = app_call(j, pid, FsRequest::Open { path, flags: open::READ })?;
+    let got = app_call(j, pid, FsRequest::Read { file: f, len: 64 });
+    app_call(j, pid, FsRequest::Close { file: f }).unwrap();
+    got.map(|g| g.1)
+}
+
+#[test]
+fn an_app_reads_its_own_assets_read_only_and_nothing_else_under_apps() {
+    let mut j = jobs_rig(true);
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    put(&mut j, "/apps/alpha/app.elf", b"elf-alpha");
+    put(&mut j, "/apps/alpha/assets/level.dat", b"alpha-level");
+    put(&mut j, "/apps/beta/app.elf", b"elf-beta");
+    put(&mut j, "/apps/beta/assets/level.dat", b"beta-level");
+    put(&mut j, "/apps/alphabet/assets/level.dat", b"alphabet");
+    j.card.borrow_mut().apps = std::vec![(21, "alpha"), (22, "beta")];
+
+    // each reads its own, whatever the request says: the id is the kernel's attestation, never a path component
+    assert_eq!(read_all(&mut j, 21, "/sd/assets/level.dat").unwrap(), b"alpha-level");
+    assert_eq!(read_all(&mut j, 22, "/sd/assets/level.dat").unwrap(), b"beta-level");
+    let st = app_call(&mut j, 21, FsRequest::Stat { path: "/sd/assets" });
+    assert!(st.is_ok(), "the directory itself");
+    let (d, _) = app_call(&mut j, 21, FsRequest::Open { path: "/sd/assets", flags: open::DIR }).unwrap();
+    assert!(app_call(&mut j, 21, FsRequest::ReadDir { dir: d }).is_ok(), "a listing uses the assets capability");
+    app_call(&mut j, 21, FsRequest::Close { file: d }).unwrap();
+
+    // a handle on the assets and one on the data directory side by side
+    let rw = open::WRITE | open::CREATE | open::TRUNC;
+    let (data, _) = app_call(&mut j, 21, FsRequest::Open { path: "/sd/data/s", flags: rw }).unwrap();
+    let (asset, _) = app_call(&mut j, 21, FsRequest::Open { path: "/sd/assets/level.dat", flags: open::READ }).unwrap();
+    app_call(&mut j, 21, FsRequest::Write { file: data, data: b"mine" }).unwrap();
+    assert_eq!(app_call(&mut j, 21, FsRequest::Read { file: asset, len: 5 }).unwrap().1, b"alpha");
+    assert_eq!(
+        app_call(&mut j, 21, FsRequest::Write { file: asset, data: b"x" }),
+        Err(err::EACCES),
+        "no write on an assets handle"
+    );
+    app_call(&mut j, 21, FsRequest::Close { file: data }).unwrap();
+    app_call(&mut j, 21, FsRequest::Close { file: asset }).unwrap();
+    assert_eq!(read_all(&mut j, 21, "/sd/data/s").unwrap(), b"mine");
+
+    // no write of any kind under /sd/assets
+    let w = |flags| FsRequest::Open { path: "/sd/assets/level.dat", flags };
+    for flags in
+        [open::WRITE | open::CREATE | open::TRUNC, open::READ | open::WRITE, open::WRITE | open::CREATE | open::APPEND]
+    {
+        assert_eq!(app_call(&mut j, 21, w(flags)), Err(err::EACCES), "{flags:#x}");
+    }
+    let new = FsRequest::Open { path: "/sd/assets/new", flags: open::WRITE | open::CREATE | open::TRUNC };
+    assert_eq!(app_call(&mut j, 21, new), Err(err::EACCES));
+    assert_eq!(app_call(&mut j, 21, FsRequest::MkDir { path: "/sd/assets/d" }), Err(err::EACCES));
+    assert_eq!(app_call(&mut j, 21, FsRequest::Remove { path: "/sd/assets/level.dat" }), Err(err::EACCES));
+    let mv = |from, to| FsRequest::Rename { from, to };
+    assert_eq!(app_call(&mut j, 21, mv("/sd/assets/level.dat", "/sd/assets/b")), Err(err::EACCES));
+    assert_eq!(app_call(&mut j, 21, mv("/sd/assets/level.dat", "/sd/data/b")), Err(err::EACCES), "out of the assets");
+    assert_eq!(app_call(&mut j, 21, mv("/sd/data/s", "/sd/assets/b")), Err(err::EACCES), "into the assets");
+    assert_eq!(read_all(&mut j, 21, "/sd/assets/level.dat").unwrap(), b"alpha-level", "untouched");
+
+    // nothing else is reachable: other apps, the app's own image, traversal, look-alike names
+    for path in [
+        "/sd/assets/../app.elf",
+        "/sd/assets/../../beta/assets/level.dat",
+        "/sd/assets/..",
+        "/sd/assets/../../alphabet/assets/level.dat",
+        "/sd/apps/alpha/assets/level.dat",
+        "/sd/apps/alpha/app.elf",
+        "/sd/apps",
+        "/sd/assetsx/level.dat",
+        "/sd/assets2",
+        "/sd/Assets/level.dat",
+        "/sd/data/../assets/level.dat",
+    ] {
+        let r = app_call(&mut j, 21, FsRequest::Open { path, flags: open::READ });
+        assert!(matches!(r, Err(err::EACCES | err::EINVAL | err::ENOENT)), "{path}: {r:?}");
+        assert_ne!(r.map(|_| ()), Ok(()), "{path}");
+    }
+    // a pid the kernel does not vouch for has no assets either, and a system peer's paths are unchanged
+    assert_eq!(read_all(&mut j, 7, "/sd/assets/level.dat"), Err(err::EACCES));
+    let sys = Peer { badge: 900, pid: 1, caps: 0, system: true };
+    let mut buf = [0u8; MSG_MAX];
+    let n = enc(&FsRequest::Stat { path: "/sd/assets/level.dat" }, 3, &mut buf).unwrap();
+    let len = j.srv.serve(&sys, &mut buf, n);
+    assert_eq!(
+        dec::<FsReply>(&buf[..len]).unwrap().1.err(),
+        Some(err::ENOENT as _),
+        "a system peer sees the volume as it is"
+    );
+    let n = enc(&FsRequest::Stat { path: "/sd/apps/beta/assets/level.dat" }, 3, &mut buf).unwrap();
+    let len = j.srv.serve(&sys, &mut buf, n);
+    assert!(dec::<FsReply>(&buf[..len]).unwrap().1.is_ok());
+}
+
 #[test]
 fn a_power_off_flushes_an_open_file_and_then_takes_no_write() {
     let mut r = rig(true);

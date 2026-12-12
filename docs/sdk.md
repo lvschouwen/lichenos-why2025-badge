@@ -123,8 +123,9 @@ fails (`AGAIN`) instead of producing a key from anything weaker. The SDK defines
 `Fs::save_atomic(path, data)` keeps a file whole across a power cut or a full card: it checks the room first (`Fs::space`,
 the volume's free bytes; too little is `NOSPC` before anything is written), writes `<path>.tmp`, syncs, then renames it over
 `path` (on a volume that refuses to replace, it removes the old file and renames; `Fs::recover_atomic(path)` at the app's start
-finishes a cut in that gap). A failed write removes its temp. Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call) and
-read-only app assets (`/apps/<id>/assets`, a second read-only fs capability); both need an fs service change (ABI op and scope).
+finishes a cut in that gap). A failed write removes its temp. Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call).
+
+**Read-only assets.** An installed app sees `/sd/assets` as the volume's `/apps/<id>/assets` (put there by the installer or the dev console's `fs put`), read-only, beside its read-write `/sd/data`. The id is the kernel's attestation of the caller (`Medium::app_of`), never a path component; nothing else under `/apps` (another app's assets, its own `app.elf` or record) is reachable, `..` is refused, and every write, create, mkdir, remove and rename on it is EACCES. A handle opened there is the assets capability's, so it never works against the data directory. System peers keep their whole-card view.
 
 ## Graphics for fast apps (#876)
 `PanelPixels::blit_l8_scaled` draws an 8-bit indexed picture through a `Palette` (RGB565 words; `Palette::from_rgb888`) at an integer
