@@ -631,3 +631,20 @@ fn sync_makes_a_write_durable_and_needs_the_write_right() {
     let mut remount: Svc<Table> = Server::new(Ram::from_image(after_sync), Table(vec![(1, "/", Rights::READ_WRITE)]));
     assert_eq!(call(&mut remount, &rw, Request::Stat { path: "/sd/log.txt" }), Ok(Out::Stat(FileKind::File, 13)));
 }
+
+#[test]
+fn op_16_is_reserved_and_answers_enotsup() {
+    // a bulk read through shared memory is a redesign (#877): the number is taken, nothing answers it
+    let mut s = svc();
+    let a = conn(1, 0);
+    for body in [&[][..], &[0u8; 8][..]] {
+        let mut buf = [0u8; MSG_MAX];
+        let n = encode(&Request::Sync, 9, &mut buf).unwrap();
+        buf[4..6].copy_from_slice(&16u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&(body.len() as u16).to_le_bytes());
+        buf[n..n + body.len()].copy_from_slice(body);
+        let len = s.serve(&a, &mut buf, n + body.len());
+        let (h, p) = decode::<Reply>(&buf[..len]).unwrap();
+        assert_eq!((h.txn, p.err()), (9, Some(err::ENOTSUP as _)));
+    }
+}
