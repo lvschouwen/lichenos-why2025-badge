@@ -144,22 +144,10 @@ impl<O: Os> Client<O> {
         buf: &'b mut [u8; MSG_MAX],
         timeout: u32,
     ) -> Result<(Rp, Received)> {
-        self.call_lending(req, buf, timeout, None)
-    }
-
-    /// `call_timeout` that moves a copy of a handle with the request (`lend`: the handle and the rights the service
-    /// gets). The caller keeps its own handle.
-    pub fn call_lending<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
-        &mut self,
-        req: &Rq,
-        buf: &'b mut [u8; MSG_MAX],
-        timeout: u32,
-        lend: Option<(&Handle<O>, u32)>,
-    ) -> Result<(Rp, Received)> {
         let txn = self.next_txn();
         let mut out = [0u8; MSG_MAX];
         let n = msg::encode_at(req, self.version, txn, &mut out)?;
-        let r = self.exchange(&out[..n], buf, timeout, lend)?;
+        let r = self.exchange(&out[..n], buf, timeout)?;
         let buf: &'b [u8; MSG_MAX] = buf;
         match Self::decode_reply::<Rp>(buf, &r, txn, req.op()) {
             Ok(p) => Ok((p, r)),
@@ -172,19 +160,8 @@ impl<O: Os> Client<O> {
     }
 
     /// The transport half of a call, not generic: one copy for every service client of an app (a core app's text is 64 KiB).
-    fn exchange(
-        &mut self,
-        req: &[u8],
-        buf: &mut [u8; MSG_MAX],
-        timeout: u32,
-        lend: Option<(&Handle<O>, u32)>,
-    ) -> Result<Received> {
-        let ep = self.live()?;
-        let sent = match lend {
-            Some((h, rights)) => ep.call_lending(req, &mut buf[..], timeout, h, rights),
-            None => ep.call(req, &mut buf[..], timeout),
-        };
-        match sent {
+    fn exchange(&mut self, req: &[u8], buf: &mut [u8; MSG_MAX], timeout: u32) -> Result<Received> {
+        match self.live()?.call(req, &mut buf[..], timeout) {
             Ok(r) => Ok(r),
             Err(e) => {
                 if lost(e) {
@@ -205,7 +182,7 @@ impl<O: Os> Client<O> {
         rep.map_err(|code| Error(code as isize))
     }
 
-    pub(crate) fn close_received(&self, r: &Received) {
+    fn close_received(&self, r: &Received) {
         if r.handle != 0 {
             drop(Handle::adopt(self.os, r.handle, 0));
         }

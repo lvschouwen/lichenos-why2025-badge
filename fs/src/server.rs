@@ -421,13 +421,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     }
 
     /// One decoded request: the reply borrows only `scratch`.
-    fn handle<'s>(
-        &mut self,
-        c: &Peer,
-        req: Request<'_>,
-        scratch: &'s mut Scratch,
-        shm: Option<&mut [u8]>,
-    ) -> Result<Reply<'s>, isize> {
+    fn handle<'s>(&mut self, c: &Peer, req: Request<'_>, scratch: &'s mut Scratch) -> Result<Reply<'s>, isize> {
         if let Request::Card = req {
             let card = self.medium.card();
             return Ok(Reply::Card(Card {
@@ -448,7 +442,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         }
         let i = self.cap(c)?;
         let faults = self.medium.faults();
-        let r = self.op(i, req, scratch, shm);
+        let r = self.op(i, req, scratch);
         self.note(r.as_ref().err().copied(), faults);
         r.map_err(Fail::errno)
     }
@@ -471,13 +465,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         }
     }
 
-    fn op<'s>(
-        &mut self,
-        i: usize,
-        req: Request<'_>,
-        s: &'s mut Scratch,
-        shm: Option<&mut [u8]>,
-    ) -> Result<Reply<'s>, Fail> {
+    fn op<'s>(&mut self, i: usize, req: Request<'_>, s: &'s mut Scratch) -> Result<Reply<'s>, Fail> {
         let app = self.conns[i].app;
         let cap = self.conns[i].cap.as_ref().ok_or(Fail::Errno(err::EACCES))?;
         let assets = self.conns[i].assets.as_ref();
@@ -573,22 +561,6 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 v.remove(pick(ro, cap, assets)?, p)?;
                 Reply::Removed
             }
-            // The bytes go straight into the caller's shared-memory object (mapped by the process around this server).
-            Request::ReadShm { file, len } => {
-                let dst = shm.ok_or(Fail::Errno(err::EINVAL))?;
-                let want = len as usize;
-                let dst = dst.get_mut(..want).ok_or(Fail::Errno(err::EINVAL))?; // more than the object holds
-                let h = handle(file)?;
-                let mut got = 0;
-                while got < want {
-                    let n = either!(cap, assets, |c| v.read(c, h, &mut dst[got..]))?;
-                    if n == 0 {
-                        break;
-                    }
-                    got += n;
-                }
-                Reply::Shm { len: got as u32 }
-            }
             Request::Sync => {
                 v.sync_as(cap)?;
                 Reply::Synced
@@ -675,7 +647,6 @@ fn op_of(r: &Request) -> u16 {
         Request::Sync => fs::op::SYNC,
         Request::Provision { .. } => fs::op::PROVISION,
         Request::Check { .. } => fs::op::CHECK,
-        Request::ReadShm { .. } => fs::op::READ_SHM,
     }
 }
 
@@ -806,13 +777,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     /// One request in `buf[..len]` from `peer`: the reply message (a result or an error, whatever the request was) is
     /// written into `buf` and its length returned. 0: even an error reply did not encode (never for a valid buffer).
     pub fn serve(&mut self, peer: &Peer, buf: &mut [u8; MSG_MAX], len: usize) -> usize {
-        self.serve_shm(peer, buf, len, None)
-    }
-
-    /// `serve`, for a request that came with a shared-memory object the caller has mapped: `shm` is its whole mapped
-    /// length. Only READ_SHM uses it; any other request with an object is refused by the caller before this.
-    pub fn serve_shm(&mut self, peer: &Peer, buf: &mut [u8; MSG_MAX], len: usize, shm: Option<&mut [u8]>) -> usize {
-        match self.call_in(peer, buf, len, &mut Scratch::new(), shm) {
+        match self.call_in(peer, buf, len, &mut Scratch::new()) {
             Ok(n) => n,
             Err((h, e)) => encode_error(&h, e, buf).unwrap_or(0),
         }
@@ -824,7 +789,6 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         buf: &mut [u8; MSG_MAX],
         len: usize,
         s: &mut Scratch,
-        shm: Option<&mut [u8]>,
     ) -> Result<usize, (Header, isize)> {
         let Some(msg) = buf.get(..len) else { return Err((BLIND, err::EINVAL)) };
         let seen = Header::peek(msg).unwrap_or_else(|_| salvage(msg));
@@ -834,7 +798,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             Ok(_) => return Err((Header { version: fs::VERSION, kind: Kind::Request, ..seen }, err::EPROTO)),
             Err(e) => return Err((Header { version: fs::VERSION, kind: Kind::Request, ..seen }, e.errno())),
         };
-        let reply = self.handle(c, req, s, shm).map_err(|e| (h, e))?;
+        let reply = self.handle(c, req, s).map_err(|e| (h, e))?;
         encode_at(&reply, h.version, h.txn, buf).map_err(|e| (h, e.errno()))
     }
 }

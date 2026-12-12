@@ -1,8 +1,7 @@
 //! The fs service, protocol version 1 (#624): files and directories on the SD card (and flash where the policy puts
 //! them, #711). A `file` is the server's id for an open file or directory, valid only on the connection that opened
 //! it (the server keys it on the IPC badge, so another app cannot use a guessed id). Data moves inline, at most
-//! `IO_MAX` bytes per READ or WRITE; READ_SHM (#877) reads up to `SHM_READ_MAX` bytes into a shared-memory object the
-//! caller moves with the request.
+//! `IO_MAX` bytes per READ or WRITE; bulk transfers through shared memory are a later op.
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
@@ -16,8 +15,6 @@ pub const PATH_MAX: usize = 116;
 pub const NAME_MAX: usize = 100;
 /// Most bytes one READ or WRITE moves.
 pub const IO_MAX: usize = 224;
-/// Most bytes one READ_SHM moves (a bounded step of the volume's serve loop; the client asks again for more).
-pub const SHM_READ_MAX: u32 = 64 * 1024;
 
 pub mod op {
     pub const OPEN: u16 = 1;
@@ -38,8 +35,6 @@ pub mod op {
     pub const PROVISION: u16 = 14;
     /// Walk the volume read-only and report (#836). A kernel-attested system peer only.
     pub const CHECK: u16 = 15;
-    /// Read into a shared-memory object moved with the request (#877, additive): `file`, `len` <= `SHM_READ_MAX`.
-    pub const READ_SHM: u16 = 16;
 }
 
 /// OPEN's flags (u32); other bits are refused.
@@ -200,12 +195,6 @@ pub enum Request<'a> {
     Check {
         deep: bool,
     },
-    /// Up to `len` (<= `SHM_READ_MAX`) bytes from the file position into the SHM object moved with this request (it
-    /// needs WRITE|MAP rights and room for `len` bytes; the server checks the mapped length). Answers `Shm`.
-    ReadShm {
-        file: u32,
-        len: u32,
-    },
 }
 
 impl<'a> Request<'a> {
@@ -226,7 +215,6 @@ impl<'a> Request<'a> {
             Request::Sync => op::SYNC,
             Request::Provision { .. } => op::PROVISION,
             Request::Check { .. } => op::CHECK,
-            Request::ReadShm { .. } => op::READ_SHM,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -262,13 +250,6 @@ impl<'a> Request<'a> {
             Request::Card | Request::Sync => Ok(()),
             Request::Provision { expect } => expect.put(w),
             Request::Check { deep } => w.bool(deep),
-            Request::ReadShm { file, len } => {
-                if len > SHM_READ_MAX {
-                    return Err(WireError::TooLong);
-                }
-                w.u32(file)?;
-                w.u32(len)
-            }
         }
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
@@ -295,13 +276,6 @@ impl<'a> Request<'a> {
             op::SYNC => Request::Sync,
             op::PROVISION => Request::Provision { expect: Volume::get(r)? },
             op::CHECK => Request::Check { deep: r.bool()? },
-            op::READ_SHM => {
-                let (file, len) = (r.u32()?, r.u32()?);
-                if len > SHM_READ_MAX {
-                    return Err(WireError::TooLong);
-                }
-                Request::ReadShm { file, len }
-            }
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -336,10 +310,6 @@ pub enum Reply<'a> {
     Synced,
     Provisioned,
     Checked(Checked),
-    /// Bytes now in the shared-memory object; fewer than asked means end of file.
-    Shm {
-        len: u32,
-    },
 }
 
 impl<'a> Reply<'a> {
@@ -360,13 +330,11 @@ impl<'a> Reply<'a> {
             Reply::Synced => op::SYNC,
             Reply::Provisioned => op::PROVISION,
             Reply::Checked(_) => op::CHECK,
-            Reply::Shm { .. } => op::READ_SHM,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Reply::Opened { file } => w.u32(file),
-            Reply::Shm { len } => w.u32(len),
             Reply::Closed | Reply::Made | Reply::Renamed | Reply::Removed | Reply::Synced | Reply::Provisioned => {
                 Ok(())
             }
@@ -414,13 +382,6 @@ impl<'a> Reply<'a> {
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
         Ok(match op {
             op::OPEN => Reply::Opened { file: r.u32()? },
-            op::READ_SHM => {
-                let len = r.u32()?;
-                if len > SHM_READ_MAX {
-                    return Err(WireError::TooLong);
-                }
-                Reply::Shm { len }
-            }
             op::CLOSE => Reply::Closed,
             op::READ => Reply::Data { data: r.bytes(IO_MAX)? },
             op::WRITE => {
@@ -472,7 +433,7 @@ mod tests {
 
     const LONG: &str = "/sd/apps/a-rather-long-directory-name/with-another-level/and-a-file-name-that-fills-the-limit-xxxxxxxxxxxxxxxxxxxxxx";
 
-    fn requests() -> [Request<'static>; 17] {
+    fn requests() -> [Request<'static>; 16] {
         [
             Request::Sync,
             Request::Provision { expect: Volume::Foreign },
@@ -490,11 +451,10 @@ mod tests {
             Request::StatFs { path: "/sd" },
             Request::Card,
             Request::Open { path: "", flags: 0 },
-            Request::ReadShm { file: 3, len: SHM_READ_MAX },
         ]
     }
 
-    fn replies() -> [Reply<'static>; 17] {
+    fn replies() -> [Reply<'static>; 16] {
         [
             Reply::Provisioned,
             Reply::Checked(Checked { state: Volume::Ok, dirs: 3, files: 1, bytes: 9, errors: 0 }),
@@ -512,20 +472,19 @@ mod tests {
             Reply::Synced,
             Reply::StatFs(FsStat { block_size: 32768, blocks: 1_000_000, free: 12 }),
             Reply::Card(Card { present: true, mounted: false, read_only: true, capacity: 64 << 30 }),
-            Reply::Shm { len: 4096 },
         ]
     }
 
     #[test]
     fn fuzz_requests() {
         let ops = check_payload!(Request, &requests());
-        assert!((op::OPEN..=op::READ_SHM).all(|o| ops[o as usize]), "every op has a sample");
+        assert!((op::OPEN..=op::CHECK).all(|o| ops[o as usize]), "every op has a sample");
     }
 
     #[test]
     fn fuzz_replies() {
         let ops = check_payload!(Reply, &replies());
-        assert!((op::OPEN..=op::READ_SHM).all(|o| ops[o as usize]), "every op has a sample");
+        assert!((op::OPEN..=op::CHECK).all(|o| ops[o as usize]), "every op has a sample");
     }
 
     #[test]
@@ -547,16 +506,6 @@ mod tests {
         assert_eq!(LONG.len(), PATH_MAX);
         let mut buf = [0u8; MSG_MAX];
         assert!(encode(&Request::Rename { from: LONG, to: LONG }, 1, &mut buf).is_ok());
-    }
-
-    #[test]
-    fn the_op_numbers_and_the_bulk_limit_are_pinned() {
-        // append-only: a client built against these must keep working (#877)
-        assert_eq!((op::SYNC, op::PROVISION, op::CHECK, op::READ_SHM), (13, 14, 15, 16));
-        assert_eq!(SHM_READ_MAX, 65536);
-        let mut buf = [0u8; MSG_MAX];
-        let over = Request::ReadShm { file: 1, len: SHM_READ_MAX + 1 };
-        assert_eq!(encode(&over, 1, &mut buf), Err(WireError::TooLong));
     }
 
     #[test]
