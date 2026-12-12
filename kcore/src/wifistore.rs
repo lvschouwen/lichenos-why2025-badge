@@ -2,7 +2,7 @@
 //! sealed in internal flash. Pure logic over a `settings::Flash` window and two scratch buffers; the kernel supplies the
 //! flash places (`sysdata::WIFI_KEY`, `sysdata::WIFI_NETS`) and the entropy for the device key.
 //!
-//! - **Device key.** 32 random bytes made on first use from the hardware noise source and kept in its own sector pair
+//! - **Device key.** 32 random bytes made on first use (and again when a list that does not open is started over) from the hardware noise source, health-tested, and kept in its own sector pair
 //!   (`WIFI_KEY`, a CRC'd A/B record). It is read into RAM for one operation, used, and wiped; no API returns it.
 //! - **Records.** The whole list is one ChaCha20-Poly1305 message in the `WIFI_NETS` pair: header (`LWFN`, seq, length),
 //!   ciphertext, tag, CRC32 of all of it. The nonce is the record's seq (little endian, then zeros) and every write bumps
@@ -140,11 +140,27 @@ fn read_key_slot<F: Flash>(f: &mut F, sector: u32) -> Option<(u32, [u8; 32])> {
 /// The device key, or `NoKey` when none was ever made.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn load_key<F: Flash>(f: &mut F) -> Result<DeviceKey, Error> {
-    let best = [read_key_slot(f, 0), read_key_slot(f, 1)].into_iter().flatten().max_by_key(|(seq, _)| *seq);
-    match best {
-        Some((_, bytes)) => Ok(DeviceKey { bytes, live: true }),
-        None => Err(Error::NoKey),
+    let (mut a, mut b) = (read_key_slot(f, 0), read_key_slot(f, 1));
+    let pick = match (&a, &b) {
+        (Some((sa, _)), Some((sb, _))) => Some(if sb > sa { 1 } else { 0 }),
+        (Some(_), None) => Some(0),
+        (None, Some(_)) => Some(1),
+        (None, None) => None,
+    };
+    let key = match pick {
+        Some(i) => {
+            let bytes = if i == 0 { a.map(|(_, k)| k) } else { b.map(|(_, k)| k) };
+            bytes.map(|bytes| DeviceKey { bytes, live: true })
+        }
+        None => None,
+    };
+    // the slots read are copies of the key: wiped, whichever won
+    for slot in [&mut a, &mut b] {
+        if let Some((_, k)) = slot.as_mut() {
+            wipe(k);
+        }
     }
+    key.ok_or(Error::NoKey)
 }
 
 /// Makes a device key from `entropy` (it fills the 32 bytes and says whether it could) and writes it to the sector the
@@ -444,32 +460,44 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 }
 
-/// Raw noise words into 32 key bytes: SHA-256 over a domain tag and `WORDS` words. `None` when a word is missing or the
-/// words are degenerate (all equal: a stuck source). No health testing beyond that: the key is made once, on a source the
-/// rng process characterised (#773), from far more words than 256 bits need.
+/// The device key from the noise source: SHA-256 over a domain tag, `COUNTED_WORDS` counted words and `MIX_WORDS` mixed ones.
+/// The counted words are the ADC codes #773 credits at 0.5 bit each, a credit that holds only while the health tests run on
+/// them: `healthy(code)` is that test (the kernel passes the rng crate's repetition and proportion tests) and a failure, a
+/// missing word, or counted words that never change, give `None`. The mixed words (`RNG_DATA`) are hashed in and never counted,
+/// and never vouch for a frozen source: the variation is checked on the counted words alone.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-pub fn key_from_words(next: &mut dyn FnMut() -> Option<u32>) -> Option<[u8; 32]> {
+pub fn key_from_words(
+    counted: &mut dyn FnMut() -> Option<u32>,
+    healthy: &mut dyn FnMut(u32) -> bool,
+    mix: &mut dyn FnMut() -> Option<u32>,
+) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(b"lichen wifi device key v1");
     let (mut first, mut varied) = (None, false);
-    for _ in 0..KEY_WORDS {
-        let w = next()?;
-        let b = w.to_le_bytes();
-        h.update(b);
+    for _ in 0..COUNTED_WORDS {
+        let w = counted()?;
+        if !healthy(w) {
+            return None;
+        }
+        h.update(w.to_le_bytes());
         match first {
-            None => first = Some(b),
-            Some(f) if f != b => varied = true,
+            None => first = Some(w),
+            Some(f) if f != w => varied = true,
             _ => {}
         }
     }
-    let out: [u8; 32] = h.finalize().into();
-    varied.then_some(out)
+    for _ in 0..MIX_WORDS {
+        h.update(mix()?.to_le_bytes());
+    }
+    let mut out: [u8; 32] = h.finalize().into();
+    let key = varied.then_some(out);
+    wipe(&mut out);
+    key
 }
 
 /// Counted words read for a key: ADC codes, which #773 credits at 0.5 bit each (the claim of the entropy service), so 1,024 of
 /// them are 512 bits for a 256-bit key. `MIX_WORDS` `RNG_DATA` words follow, hashed in but uncounted, as the rng service does.
-pub const KEY_WORDS: usize = 1024 + MIX_WORDS;
 pub const COUNTED_WORDS: usize = 1024;
 pub const MIX_WORDS: usize = 128;
 

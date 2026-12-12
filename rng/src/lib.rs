@@ -16,18 +16,25 @@
 #![no_std]
 
 mod health;
+#[cfg(feature = "csprng")]
 mod quota;
+#[cfg(feature = "csprng")]
 mod rng;
+#[cfg(feature = "csprng")]
 mod service;
 
 pub use health::{Health, HealthError, APT_CUTOFF, APT_WINDOW, CLAIMED_MILLIBITS, RCT_CUTOFF};
+#[cfg(feature = "csprng")]
 pub use quota::{Quota, CLIENTS, CLIENT_CAPACITY, CLIENT_REFILL_PER_S, TOTAL_CAPACITY, TOTAL_REFILL_PER_S};
+#[cfg(feature = "csprng")]
 pub use rng::{
     Error, Rng, Source, SourceError, MAX_REQUEST, MIX_WORDS, RESEED_BYTES, RESEED_MS, RETRY_MS, SEED_BITS, SEED_WORDS,
     STARTUP_WORDS,
 };
+#[cfg(feature = "csprng")]
 pub use service::{Fail, Service, MAX_BYTES};
 
+#[cfg(feature = "csprng")]
 /// Overwrite `buf` with zeros so the compiler cannot drop the stores.
 pub fn wipe(buf: &mut [u8]) {
     use zeroize::Zeroize;

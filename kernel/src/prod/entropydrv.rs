@@ -125,25 +125,34 @@ pub(super) fn poll() {
     }
 }
 
-/// Key material for the saved Wi-Fi networks (#863): `COUNTED_WORDS` ADC codes (the source #773 credits, 0.5 bit each: 512
-/// bits for a 256-bit key) then `MIX_WORDS` `RNG_DATA` words (hashed in, uncounted), conditioned by SHA-256. False when the
-/// source is not up or stops. Core 0's serve path only, at most once in the badge's life (about 32 ms).
+/// Key material for the saved Wi-Fi networks (#863): `COUNTED_WORDS` ADC codes (the source #773 credits, 0.5 bit each: 512 bits
+/// for a 256-bit key) then `MIX_WORDS` `RNG_DATA` words (hashed in, uncounted), conditioned by SHA-256. The credit holds only
+/// under the health tests, so every counted code goes through the rng service's repetition and proportion tests (`lichen_rng::Health`)
+/// and the ADC's own liveness check runs before and after; any failure gives no key. False when the source is not up or fails.
+/// Core 0's serve path only. A key is made when none exists, or when the sealed list does not open and is started over (about 32 ms).
 pub(crate) fn key_material(out: &mut [u8; 32]) -> bool {
-    use lichen_kcore::wifistore::COUNTED_WORDS;
     let mut host = Board;
-    let mut n = 0usize;
-    let key = lichen_kcore::wifistore::key_from_words(&mut || {
-        n += 1;
-        if n <= COUNTED_WORDS {
-            host.code().ok()
-        } else {
-            host.sample().ok()
-        }
-    });
+    if !host.batch_ok() {
+        return false;
+    }
+    let mut health = lichen_rng::Health::new();
+    let mut codes = Board;
+    let mut mix = Board;
+    let key = lichen_kcore::wifistore::key_from_words(
+        &mut || codes.code().ok(),
+        &mut |c| health.feed(c).is_ok(),
+        &mut || mix.sample().ok(),
+    );
+    let ok = host.batch_ok();
     match key {
-        Some(k) => {
+        Some(mut k) if ok => {
             *out = k;
+            lichen_abi::wipe(&mut k);
             true
+        }
+        Some(mut k) => {
+            lichen_abi::wipe(&mut k);
+            false
         }
         None => false,
     }

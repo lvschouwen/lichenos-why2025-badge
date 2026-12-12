@@ -30,7 +30,7 @@ service 14: they must be there at link-up, before any app runs. A saved network 
 and joined again at the next boot; Settings sees names only and asks for a join, a forget or a disconnect by name
 (system ops 19 to 21), so the passphrase never goes back to an app.
 
-- **Storage.** A 32-byte device key from the hardware noise source (1,024 ADC codes (credited 0.5 bit each, #773) plus 128 RNG_DATA words, SHA-256), made on first use, in its own
+- **Storage.** A 32-byte device key from the hardware noise source (1,024 ADC codes (credited 0.5 bit each, #773) plus 128 RNG_DATA words, SHA-256), made when none exists (or the sealed list is lost and started over), in its own
   sysdata sector pair (`WIFI_KEY`); the list is one ChaCha20-Poly1305 message in `WIFI_NETS` (record header as associated
   data, the record's seq as nonce, CRC and a read-back on every write). Writing a list erases the sector that held the
   earlier one, so a forgotten network leaves no copy. The key and the decrypted list live in RAM for one operation and are

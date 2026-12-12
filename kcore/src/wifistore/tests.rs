@@ -256,29 +256,63 @@ fn a_corrupt_list_is_reported_and_erase_all_starts_over() {
     with(&mut r, |s| s.save(&k, b"lab", PSK)).unwrap();
 }
 
+/// A counted source of `f(n)` for n = 1, 2, ... and a mix source that is always live.
+fn words(f: impl Fn(u32) -> u32, mut healthy: impl FnMut(u32) -> bool) -> Option<[u8; 32]> {
+    let mut n = 0u32;
+    let mut m = 0u32;
+    key_from_words(
+        &mut || {
+            n += 1;
+            Some(f(n))
+        },
+        &mut |c| healthy(c),
+        &mut || {
+            m += 1;
+            Some(m.wrapping_mul(2_654_435_761))
+        },
+    )
+}
+
 #[test]
 fn the_key_conditioner_refuses_a_missing_or_stuck_source_and_depends_on_every_word() {
-    let mut n = 0u32;
-    let a = key_from_words(&mut || {
-        n += 1;
-        Some(n.wrapping_mul(2_654_435_761))
-    })
-    .unwrap();
-    let mut m = 0u32;
-    let b = key_from_words(&mut || {
-        m += 1;
-        Some(if m == 200 { 7 } else { m.wrapping_mul(2_654_435_761) })
-    })
-    .unwrap();
-    assert_ne!(a, b, "one different word changes the key");
-    assert_eq!(key_from_words(&mut || Some(5)), None, "a stuck source");
+    let a = words(|n| n.wrapping_mul(2_654_435_761), |_| true).unwrap();
+    let b = words(|n| if n == 200 { 7 } else { n.wrapping_mul(2_654_435_761) }, |_| true).unwrap();
+    assert_ne!(a, b, "one different counted word changes the key");
+    assert_eq!(words(|_| 5, |_| true), None, "a stuck source");
     let mut k = 0;
     assert_eq!(
-        key_from_words(&mut || {
-            k += 1;
-            (k < 100).then_some(k)
-        }),
+        key_from_words(
+            &mut || {
+                k += 1;
+                (k < 100).then_some(k)
+            },
+            &mut |_| true,
+            &mut || Some(1),
+        ),
         None,
         "a source that stops"
+    );
+}
+
+#[test]
+fn live_mix_words_never_vouch_for_frozen_counted_codes() {
+    // 1,024 identical non-zero codes (a frozen ADC) with a live RNG_DATA: no key (it would hold 0 counted bits)
+    assert_eq!(words(|_| 0xFB, |_| true), None);
+    // a counted source that varies only in its last code is still a source that varies
+    assert!(words(|n| if n == COUNTED_WORDS as u32 { 0xFC } else { 0xFB }, |_| true).is_some());
+}
+
+#[test]
+fn a_failed_health_test_on_a_counted_code_gives_no_key() {
+    // the rng crate's tests: a run of 41 identical codes, or a window dominated by one value
+    let mut h = lichen_rng::Health::new();
+    // codes that vary overall but repeat 41 in a row once
+    let f = |n: u32| if (300..341).contains(&n) { 0xFB } else { 0xF8 + (n.wrapping_mul(7) % 7) };
+    let r = words(f, |c| h.feed(c).is_ok());
+    assert_eq!(r, None, "a repetition run in the counted codes ends the key");
+    let mut h = lichen_rng::Health::new();
+    assert!(
+        words(|n| 0xF8 + (n.wrapping_mul(2_654_435_761) >> 13) % 7, |c| h.feed(c).is_ok()).is_some(),
+        "a source that passes"
     );
 }

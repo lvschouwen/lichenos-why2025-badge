@@ -7,12 +7,15 @@ description = "Lichen entropy health tests, conditioner and CSPRNG policy (#773)
 
 [dependencies]
 # SHA-256 conditioner (the version kcore and boot-core use); no std, no asm feature.
-sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
 # The CSPRNG itself (#773): RustCrypto's ChaCha20Rng, MIT OR Apache-2.0, maintained, with its own known-answer tests. We write no
 # cipher code, only the seeding and reseeding policy around it.
-chacha20 = { version = "0.10", default-features = false, features = ["rng", "zeroize"] }
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "zeroize"], optional = true }
 # Wipes the seed material and the intermediate digests (the RNG state wipes itself on drop with the feature above).
-zeroize = { version = "1.8", default-features = false }
+zeroize = { version = "1.8", default-features = false, optional = true }
 
 [features]
-default = []
+# The generator, conditioner and quota (the rng process). Off, the crate is the health tests alone (`Health`), which the kernel runs on
+# the Wi-Fi device key's counted codes (#863) without taking SHA-256 or ChaCha20 into its tree (the gate keeps sha2 kcore's alone).
+default = ["csprng"]
+csprng = ["dep:sha2", "dep:chacha20", "dep:zeroize"]

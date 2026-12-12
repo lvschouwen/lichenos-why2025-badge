@@ -122,6 +122,9 @@ svc-kill = ["esp32p4"]
 boot-core = { path = "../boot/boot-core", default-features = false, features = ["writer"] }
 lichen-abi = { path = "../abi" }
 lichen-kcore = { path = "../kcore" }
+# The entropy health tests (repetition count, adaptive proportion): the saved Wi-Fi networks' device key runs its counted ADC codes
+# through them (#863, #773). Pure logic; the crate's generator is not linked.
+lichen-rng = { path = "../rng", default-features = false }
 # #684 First Light: the prod display service renders its test pattern and status screen with it.
 lichen-gfx = { path = "../gfx" }
 lichen-platform-esp32p4 = { path = "../platform/esp32p4", optional = true }
