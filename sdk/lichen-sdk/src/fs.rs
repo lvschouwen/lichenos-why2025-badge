@@ -9,11 +9,12 @@ use crate::abi::msg::MSG_MAX;
 use crate::abi::svc::fs::{Reply, Request};
 use crate::abi::svc::id;
 use crate::client::Client;
+use crate::handle::Shm;
 
 use crate::os::{Error, Os, Result, Sys};
 
 use crate::abi::svc::fs::{fit_name, DirEntry};
-pub use crate::abi::svc::fs::{open, Card, FileKind, FsStat, Stat, Whence, IO_MAX, NAME_MAX, PATH_MAX};
+pub use crate::abi::svc::fs::{open, Card, FileKind, FsStat, Stat, Whence, IO_MAX, NAME_MAX, PATH_MAX, SHM_READ_MAX};
 
 /// An open file or directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +106,26 @@ impl<O: Os> Fs<O> {
         }
         out[..data.len()].copy_from_slice(data);
         Ok(data.len())
+    }
+    /// Bulk read (#877): up to `len` bytes (at most `SHM_READ_MAX` and `shm.len()`) from the file position straight into
+    /// `shm`, from its first byte; returns how many arrived (fewer than `len` is the end of the file). The service gets a
+    /// copy of the handle for the call only; map `shm` afterwards to read the bytes. One call is one bounded step of the
+    /// card: ask again for more.
+    pub fn read_shm(&mut self, f: FileId, shm: &Shm<O>, len: usize) -> Result<usize> {
+        use crate::abi::rights;
+        if len > SHM_READ_MAX as usize || len > shm.len() {
+            return Err(Error::INVAL);
+        }
+        let mut b = [0; MSG_MAX];
+        let req = Request::ReadShm { file: f.0, len: len as u32 };
+        let lend = Some((shm.handle(), rights::MAP | rights::READ | rights::WRITE));
+        let (rep, got) = self.c.call_lending::<_, Reply>(&req, &mut b, self.c.timeout_us(), lend)?;
+        self.c.close_received(&got);
+        let Reply::Shm { len: n } = rep else { return Err(Error::PROTO) };
+        if n as usize > len {
+            return Err(Error::PROTO); // more than was asked
+        }
+        Ok(n as usize)
     }
     /// Reads until `out` is full or the file ends; returns the bytes read.
     pub fn read_to_end(&mut self, f: FileId, out: &mut [u8]) -> Result<usize> {
@@ -559,6 +580,54 @@ mod tests {
             "the old file stays until the rename"
         );
         assert_eq!(order.last(), Some(&"sync"));
+    }
+
+    /// #877: a bulk read moves a copy of the SHM handle with the request, keeps the caller's own, and checks the
+    /// answer against what was asked.
+    #[test]
+    fn a_bulk_read_lends_a_copy_of_the_object_and_keeps_the_callers() {
+        use crate::abi::rights;
+        use crate::abi::svc::fs::Request;
+        let os = MockOs::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        os.serve(id::FS, move |_, m| {
+            let (h, req) = msg::decode::<Request>(m).unwrap();
+            let Ok(Request::ReadShm { file, len }) = req else { panic!("{req:?}") };
+            log.borrow_mut().push((file, len));
+            // a short answer: the end of the file
+            reply(&h, &Reply::Shm { len: len.min(100) }, None)
+        });
+        let mut fs = Fs::connect(&os).unwrap();
+        let shm = Shm::new(&os, 4096).unwrap();
+        assert_eq!(fs.read_shm(FileId(7), &shm, 4096), Ok(100));
+        assert_eq!(*seen.borrow(), [(7, 4096)]);
+        let moved = os.moved();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].1, rights::MAP | rights::READ | rights::WRITE, "exactly what the service needs");
+        assert_ne!(moved[0].0, shm.handle().raw(), "a copy moved, not the caller's handle");
+        assert!(os.is_open(shm.handle().raw()), "the caller keeps its own");
+        // limits are the caller's to keep: more than the object, or than a step
+        assert_eq!(fs.read_shm(FileId(7), &shm, 4097), Err(Error::INVAL));
+        assert_eq!(fs.read_shm(FileId(7), &shm, SHM_READ_MAX as usize + 1), Err(Error::INVAL));
+        assert_eq!(seen.borrow().len(), 1, "nothing was sent for them");
+    }
+
+    #[test]
+    fn a_bulk_read_answer_longer_than_asked_is_a_protocol_error() {
+        let os = MockOs::new();
+        os.serve(id::FS, |_, m| {
+            let (h, _) = msg::decode::<Request>(m).unwrap();
+            reply(&h, &Reply::Shm { len: 9000 }, None)
+        });
+        let mut fs = Fs::connect(&os).unwrap();
+        let shm = Shm::new(&os, 4096).unwrap();
+        assert_eq!(fs.read_shm(FileId(1), &shm, 16), Err(Error::PROTO));
+        // a refused call closes the copy it made
+        os.fail_next_ipc(Error::BUSY);
+        let before = os.open_count();
+        assert_eq!(fs.read_shm(FileId(1), &shm, 16), Err(Error::BUSY));
+        assert_eq!(os.open_count(), before, "no handle leaks");
     }
 
     #[test]

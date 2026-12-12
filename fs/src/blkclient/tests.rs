@@ -668,6 +668,58 @@ fn statfs_reports_the_rooms_an_app_save_needs() {
     assert_eq!(ask(&mut j, "/sd/apps"), Err(err::EACCES));
 }
 
+/// One READ_SHM from `pid` into `shm` (None: the request came without an object).
+fn read_shm(j: &mut Jobs, pid: u32, file: u32, len: u32, shm: Option<&mut [u8]>) -> Result<u32, isize> {
+    let peer = Peer { badge: pid, pid, caps: 0, system: false };
+    let mut buf = [0u8; MSG_MAX];
+    let n = enc(&FsRequest::ReadShm { file, len }, 3, &mut buf).unwrap();
+    let out = j.srv.serve_shm(&peer, &mut buf, n, shm);
+    match dec::<FsReply>(&buf[..out]).unwrap().1 {
+        Ok(FsReply::Shm { len }) => Ok(len),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => Err(e as isize),
+    }
+}
+
+#[test]
+fn a_bulk_read_fills_the_callers_object_in_steps_from_data_and_assets() {
+    let mut j = jobs_rig(true);
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    let big: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+    put(&mut j, "/apps/alpha/assets/big.bin", &big);
+    j.card.borrow_mut().apps = std::vec![(21, "alpha"), (22, "beta")];
+    let rw = open::WRITE | open::CREATE | open::TRUNC;
+    let (d, _) = app_call(&mut j, 21, FsRequest::Open { path: "/sd/data/mine", flags: rw }).unwrap();
+    app_call(&mut j, 21, FsRequest::Write { file: d, data: b"private" }).unwrap();
+    app_call(&mut j, 21, FsRequest::Close { file: d }).unwrap();
+
+    let (f, _) = app_call(&mut j, 21, FsRequest::Open { path: "/sd/assets/big.bin", flags: open::READ }).unwrap();
+    let mut shm = std::vec![0u8; 4096];
+    assert_eq!(read_shm(&mut j, 21, f, 4096, Some(&mut shm)), Ok(4096));
+    assert_eq!(shm[..], big[..4096], "the first step");
+    assert_eq!(
+        read_shm(&mut j, 21, f, 4096, Some(&mut shm)),
+        Ok(904),
+        "the file position moved on; a short read is the end"
+    );
+    assert_eq!(shm[..904], big[4096..]);
+    assert_eq!(read_shm(&mut j, 21, f, 100, Some(&mut shm)), Ok(0), "at the end");
+    // the data directory's handle, too
+    let (m, _) = app_call(&mut j, 21, FsRequest::Open { path: "/sd/data/mine", flags: open::READ }).unwrap();
+    assert_eq!(read_shm(&mut j, 21, m, 64, Some(&mut shm)), Ok(7));
+    assert_eq!(&shm[..7], b"private");
+
+    // refusals: no object, more than the object holds, a handle that is not the caller's, one over the step limit
+    let (g, _) = app_call(&mut j, 21, FsRequest::Open { path: "/sd/assets/big.bin", flags: open::READ }).unwrap();
+    assert_eq!(read_shm(&mut j, 21, g, 16, None), Err(err::EINVAL));
+    assert_eq!(read_shm(&mut j, 21, g, 4097, Some(&mut shm)), Err(err::EINVAL));
+    assert_eq!(read_shm(&mut j, 22, g, 16, Some(&mut shm)), Err(err::EBADF));
+    assert_eq!(read_shm(&mut j, 21, 0xFFFF_FFF, 16, Some(&mut shm)), Err(err::EBADF));
+    let mut one = std::vec![0u8; 16];
+    assert_eq!(read_shm(&mut j, 21, g, 16, Some(&mut one)), Ok(16));
+    assert_eq!(one[..], big[..16], "nothing of the refused calls consumed the file");
+}
+
 #[test]
 fn a_power_off_flushes_an_open_file_and_then_takes_no_write() {
     let mut r = rig(true);

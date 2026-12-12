@@ -269,6 +269,22 @@ impl<O: Os> Endpoint<O> {
     pub fn call(&self, msg: &[u8], reply: &mut [u8], timeout_us: u32) -> Result<Received> {
         self.ipc(sys::IPC_CALL, msg, reply, None, timeout_us)
     }
+    /// `call`, moving a copy of `h` to the service (made with `rights`, a subset of its own; needs DUP and TRANSFER):
+    /// the caller keeps `h`. The copy is closed again when the call fails, so nothing leaks (#877: bulk reads).
+    pub fn call_lending(
+        &self,
+        msg: &[u8],
+        reply: &mut [u8],
+        timeout_us: u32,
+        h: &Handle<O>,
+        rights: u32,
+    ) -> Result<Received> {
+        let copy = h.dup(rights | rights::TRANSFER)?; // the copy needs TRANSFER to move; the service gets `rights` only
+        let want = rights::derive(copy.rights, rights, rights::TRANSFER).map_err(Error)?;
+        let r = self.ipc(sys::IPC_CALL, msg, reply, Some((copy.h, want)), timeout_us)?;
+        copy.into_raw(); // the kernel moved it
+        Ok(r)
+    }
     pub fn recv(&self, buf: &mut [u8], timeout_us: u32) -> Result<Received> {
         self.ipc(sys::IPC_RECV, &[], buf, None, timeout_us)
     }

@@ -123,7 +123,7 @@ fails (`AGAIN`) instead of producing a key from anything weaker. The SDK defines
 `Fs::save_atomic(path, data)` keeps a file whole across a power cut or a full card: it checks the room first (`Fs::space`,
 the volume's free bytes; too little is `NOSPC` before anything is written), writes `<path>.tmp`, syncs, then renames it over
 `path` (on a volume that refuses to replace, it removes the old file and renames; `Fs::recover_atomic(path)` at the app's start
-finishes a cut in that gap). A failed write removes its temp. Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call).
+finishes a cut in that gap). A failed write removes its temp. `Fs::read_shm(file, &shm, len)` is the bulk read: up to 64 KiB a call straight into a `Shm` (the service gets a copy of the handle for the call; map the `Shm` afterwards), where `read` moves 224 bytes.
 
 **Read-only assets.** An installed app sees `/sd/assets` as the volume's `/apps/<id>/assets` (put there by the installer or the dev console's `fs put`), read-only, beside its read-write `/sd/data`. The id is the kernel's attestation of the caller (`Medium::app_of`), never a path component; nothing else under `/apps` (another app's assets, its own `app.elf` or record) is reachable, `..` is refused, and every write, create, mkdir, remove and rename on it is EACCES. A handle opened there is the assets capability's, so it never works against the data directory. System peers keep their whole-card view.
 

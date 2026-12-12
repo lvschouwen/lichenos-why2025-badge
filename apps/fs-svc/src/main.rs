@@ -313,6 +313,36 @@ fn idle_step(srv: &mut Srv) -> bool {
     did
 }
 
+/// A request that came with a handle: only READ_SHM (#877) may, and then the object is mapped for the call only. Every
+/// other request, an object that cannot be mapped for writing, and any handle after the call are refused or closed, so a
+/// client cannot fill this process's handle table or keep a window into it.
+fn serve_with_object(srv: &mut Srv, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) -> usize {
+    use abi::calls::prot;
+    let h = d.out_handle as usize;
+    let len = d.out_len as usize;
+    let is_read_shm = buf.get(..len).and_then(|m| abi::msg::Header::peek(m).ok()).is_some_and(|hd| {
+        hd.service == id::FS && hd.kind == abi::msg::Kind::Request && hd.op == abi::svc::fs::op::READ_SHM
+    });
+    let n = if !is_read_shm {
+        lichen_fs::server::refuse(buf, len, abi::err::EINVAL)
+    } else {
+        // SHM_MAP answers the object's real mapped length in a1: the server never trusts a length the client names
+        let (addr, mapped) = abi::syscall6(abi::sys::SHM_MAP, [h, prot::ALL as usize, 0, 0, 0, 0]);
+        if addr <= 0 {
+            lichen_fs::server::refuse(buf, len, abi::err::EACCES)
+        } else {
+            // SAFETY: the window just mapped read-write, `mapped` bytes; it is unmapped below, before this function
+            // returns, and the slice does not escape `serve_shm`.
+            let shm = unsafe { core::slice::from_raw_parts_mut(addr as usize as *mut u8, mapped) };
+            let n = srv.serve_shm(&peer(d), buf, len, Some(shm));
+            abi::syscall6(abi::sys::SHM_UNMAP, [h, 0, 0, 0, 0, 0]);
+            n
+        }
+    };
+    abi::handle_close(h);
+    n
+}
+
 /// One wake of the serve loop: a request to answer, or a notice of the kernel.
 fn serve(srv: &mut Srv, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) {
     if d.out_flags & recv::PEER_CLOSED != 0 {
@@ -322,17 +352,16 @@ fn serve(srv: &mut Srv, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) {
         // the lost notices name no connection: fail closed, every client starts afresh
         srv.lost();
     }
-    if d.out_handle != 0 {
-        // a request carries no handle: close what came, so a client cannot fill this table
-        abi::handle_close(d.out_handle as usize);
-    }
     if d.out_reply == 0 {
+        if d.out_handle != 0 {
+            abi::handle_close(d.out_handle as usize);
+        }
         return;
     }
-    let n = if d.out_handle != 0 {
-        lichen_fs::server::refuse(buf, d.out_len as usize, abi::err::EINVAL)
-    } else {
+    let n = if d.out_handle == 0 {
         srv.serve(&peer(d), buf, d.out_len as usize)
+    } else {
+        serve_with_object(srv, d, buf)
     };
     let mut r = IpcDesc { send_ptr: buf.as_ptr() as u32, send_len: n as u32, reply: d.out_reply, ..IpcDesc::default() };
     reply(&mut r);
