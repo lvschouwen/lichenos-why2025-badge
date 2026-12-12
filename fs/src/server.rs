@@ -403,7 +403,16 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         let v = self.volume()?;
         let (cap, assets) = match policy {
             Some((prefix, rights)) => (v.grant(prefix, rights).map_err(errno)?, None),
-            None => (app.grant(v).map_err(Fail::errno)?, Some(app.grant_assets(v).map_err(Fail::errno)?)),
+            None => {
+                let data = app.grant(v).map_err(Fail::errno)?;
+                match app.grant_assets(v) {
+                    Ok(a) => (data, Some(a)),
+                    Err(e) => {
+                        let _ = v.revoke(data); // no half-granted connection
+                        return Err(e.errno());
+                    }
+                }
+            }
         };
         let mounts = self.mounts;
         let conn = &mut self.conns[i];
@@ -534,7 +543,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 let Some(cursor) = slot.cursor else { return Ok(Reply::Entry(None)) };
                 let path = core::str::from_utf8(&slot.path[..slot.len as usize]).map_err(|_| Fail::Errno(err::EIO))?;
                 // a listing of the assets directory was opened with the assets capability
-                let ro = path.starts_with("/apps/");
+                let ro = app.is_some() && path.starts_with("/apps/");
                 let got = v.readdir(pick(ro, cap, assets)?, path, cursor, &mut s.entry)?;
                 slot.cursor = got.next;
                 if got.count == 0 {

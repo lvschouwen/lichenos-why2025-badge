@@ -646,6 +646,31 @@ fn an_app_reads_its_own_assets_read_only_and_nothing_else_under_apps() {
 }
 
 #[test]
+fn a_system_peer_lists_the_app_directories_as_before() {
+    let mut j = jobs_rig(true);
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    put(&mut j, "/apps/beta/app.elf", b"elf");
+    put(&mut j, "/apps/beta/assets/level.dat", b"lvl");
+    let sys = Peer { badge: 900, pid: 1, caps: 0, system: true };
+    let mut call_sys = |req: FsRequest| {
+        let mut buf = [0u8; MSG_MAX];
+        let n = enc(&req, 3, &mut buf).unwrap();
+        let len = j.srv.serve(&sys, &mut buf, n);
+        match dec::<FsReply>(&buf[..len]).unwrap().1 {
+            Ok(FsReply::Opened { file }) => Ok(file),
+            Ok(FsReply::Entry(e)) => Ok(e.map_or(0, |e| e.name.len() as u32)),
+            Ok(_) => Ok(0),
+            Err(e) => Err(e as isize),
+        }
+    };
+    for dir in ["/sd/apps/beta", "/sd/apps/beta/assets", "/sd/apps"] {
+        let d = call_sys(FsRequest::Open { path: dir, flags: open::DIR }).unwrap();
+        assert!(call_sys(FsRequest::ReadDir { dir: d }).unwrap() > 0, "{dir} lists an entry");
+        call_sys(FsRequest::Close { file: d }).unwrap();
+    }
+}
+
+#[test]
 fn statfs_reports_the_rooms_an_app_save_needs() {
     let mut j = jobs_rig(true);
     j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
